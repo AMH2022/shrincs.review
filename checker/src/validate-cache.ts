@@ -723,7 +723,7 @@ export async function loadValidatedRepoAsync(
       reviews: sliceLoaded<ReviewFrontMatter>(spec.reviewsRange[0], spec.reviewsRange[1]),
       decisions: sliceLoaded<DecisionFrontMatter>(spec.decisionsRange[0], spec.decisionsRange[1]),
       withdrawal: spec.withdrawalIdx >= 0 ? (loaded[spec.withdrawalIdx] as RecordFile<WithdrawalFrontMatter> | undefined) : undefined,
-      evidence: [],
+      evidence: safeWalk(join(root, spec.dirRel, "evidence"), () => true, root).map((p) => repoPath(root, p)),
     });
   }
 

@@ -171,11 +171,14 @@ export class PolicyExecutor {
     const c = this.counter(a.sub_pass);
     if (c.prs >= p.sub_passes[a.sub_pass].prs) return this.drop("propose", "sub-pass-cap:prs");
     if (this.run.prs >= p.caps.prs_per_run) return this.drop("propose", "run-cap:prs");
+    const propKey = `propose|${a.proposal}|${[...new Set(objs)].sort().join(",")}`;
+    if (this.seen.has(propKey)) return this.drop("propose", "duplicate");
     const n = this.run.prs + 1;
     const path = proposalPath(a.proposal, objs, this.ctx.runId, n);
     if (!pathAllowed(path)) return this.drop("propose", "path-not-allowed");
     c.prs++;
     this.run.prs++;
+    this.seen.add(propKey);
     const branch = `orchestrator/${this.ctx.runId}/${n}`;
     const title = `orchestrator ${this.ctx.runId}: ${a.proposal} ${objs.join(" ")}`;
     return {

@@ -216,6 +216,29 @@ function isSafeJsonFlowValue(s: string, start: number, end: number): boolean {
   return s.charCodeAt(k) === 35 && k > start && (s.charCodeAt(k - 1) === 32 || s.charCodeAt(k - 1) === 9);
 }
 
+function isYamlSpecialFloatAt(s: string, start: number, end: number, dotIdx: number): boolean {
+  if (dotIdx + 4 > end) return false;
+  const c1 = s.charCodeAt(dotIdx + 1);
+  const c2 = s.charCodeAt(dotIdx + 2);
+  const c3 = s.charCodeAt(dotIdx + 3);
+  const isInf = (c1 === 105 || c1 === 73) && (c2 === 110 || c2 === 78) && (c3 === 102 || c3 === 70);
+  const isNan = (c1 === 110 || c1 === 78) && (c2 === 97 || c2 === 65) && (c3 === 110 || c3 === 78);
+  if (!isInf && !isNan) return false;
+  if (dotIdx + 4 < end) {
+    const next = s.charCodeAt(dotIdx + 4);
+    if (next !== 32 && next !== 9 && next !== 93 && next !== 44 && next !== 35) return false;
+  }
+  if (dotIdx === start) return true;
+  const prev = s.charCodeAt(dotIdx - 1);
+  if (prev === 32 || prev === 9 || prev === 91 || prev === 44) return true;
+  if (isInf && (prev === 43 || prev === 45)) { // '+' or '-' before .inf
+    if (dotIdx - 1 === start) return true;
+    const beforeSign = s.charCodeAt(dotIdx - 2);
+    return beforeSign === 32 || beforeSign === 9 || beforeSign === 91 || beforeSign === 44;
+  }
+  return false;
+}
+
 function isSafeValueSpan(s: string, start: number, end: number): boolean {
   if (start >= end) return true;
   const vc = s.charCodeAt(start);
@@ -244,6 +267,8 @@ function isSafeValueSpan(s: string, start: number, end: number): boolean {
     if (ch === 39) { inSingle = true; continue; }
     if (ch === 35 && k > start && (s.charCodeAt(k - 1) === 32 || s.charCodeAt(k - 1) === 9)) break;
     if (ch === 123 || ch === 125 || ch === 38 || ch === 42 || ch === 33) return false; // {, }, &, *, !
+    if (ch === 58 && (k + 1 === end || s.charCodeAt(k + 1) === 32 || s.charCodeAt(k + 1) === 9)) return false; // unquoted ':' followed by whitespace/EOL
+    if (ch === 46 && isYamlSpecialFloatAt(s, start, end, k)) return false; // .inf / .nan YAML 1.2 special floats
     if (ch === 91) { bracketDepth++; continue; } // [
     if (ch === 93) {
       if (bracketDepth <= 0) return false;
@@ -262,7 +287,7 @@ function isSafeValueSpan(s: string, start: number, end: number): boolean {
  * verified-unique keys and no anchors, aliases, tags, or flow mappings; everything else falls back to `yaml`.
  */
 function isSafeForBunYaml(yamlText: string): boolean {
-  if (yamlText.includes("\r")) return false;
+  if (yamlText.includes("\r") || yamlText.includes("\t")) return false;
   const len = yamlText.length;
   let slotCount = 0; // number of (indent, k0, k1) triples currently on the active mapping stack
   let blockScalarIndent = -1;
@@ -355,9 +380,11 @@ function isSafeForBunYaml(yamlText: string): boolean {
 export function parseFrontMatter(text: string, path = "<input>"): Parsed {
   const normalized = text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
   if (!normalized.startsWith("---\n")) throw new FrontMatterError(path, "missing front matter");
-  const end = normalized.indexOf("\n---", 4);
-  if (end < 0) throw new FrontMatterError(path, "unterminated front matter");
-  const yamlText = normalized.slice(4, end);
+  const fenceRe = /\n---[ \t]*(?:\n|$)/g;
+  fenceRe.lastIndex = 4;
+  const fenceMatch = fenceRe.exec(normalized);
+  if (!fenceMatch) throw new FrontMatterError(path, "unterminated front matter");
+  const yamlText = normalized.slice(4, fenceMatch.index);
   if (FORBIDDEN_CHARS.test(yamlText)) throw new FrontMatterError(path, "control or bidirectional characters in front matter");
   let data: unknown;
   let usedNative = false;
@@ -379,8 +406,7 @@ export function parseFrontMatter(text: string, path = "<input>"): Parsed {
   }
   if (data === null || typeof data !== "object" || Array.isArray(data)) throw new FrontMatterError(path, "front matter is not a mapping");
   if (!usedNative) flattenStrings(data);
-  const afterFence = normalized.indexOf("\n", end + 1);
-  const body = afterFence < 0 ? "" : normalized.slice(afterFence + 1);
+  const body = normalized.slice(fenceMatch.index + fenceMatch[0].length);
   return { data: data as Record<string, unknown>, body };
 }
 

@@ -278,4 +278,40 @@ describe("validate-cache", () => {
     expect(out.written).toHaveLength(1);
     expect(out.used).toEqual(out.written);
   });
+
+  it("SEC-12: populates finding evidence so validateContent checks witness.json and evidence_receipts identically to loadRepo", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-sec12-"));
+    dirs.push(cacheDir);
+    const { root, write } = makeCheckout();
+
+    // 1. Malformed witness.json + valid evidence_receipts[].evidence_path on finding & review
+    mkdirSync(join(root, "findings/FND-000001/evidence"), { recursive: true });
+    writeFileSync(join(root, "findings/FND-000001/evidence/witness.json"), "{not valid json");
+    writeFileSync(join(root, "findings/FND-000001/evidence/repro.txt"), "ok\n");
+    write("findings/FND-000001/finding.md", {
+      ...findingData("FND-000001"),
+      evidence_receipts: [{ method: "toy-poc", summary: "Repro.", evidence_path: "findings/FND-000001/evidence/repro.txt" }],
+    }, "Finding body.\n");
+    const rev = reviewRec("FND-000001", 2, "valid");
+    write(rev.path, {
+      ...rev.data,
+      evidence_receipts: [{ method: "toy-poc", summary: "Confirmed.", evidence_path: "findings/FND-000001/evidence/repro.txt" }],
+    }, "Review.\n");
+
+    const ref = runReference(root);
+    expect(ref.some((i) => i.path === "findings/FND-000001/evidence/witness.json")).toBe(true);
+    expect(ref.filter((i) => i.rule === "receipt.missing-file")).toEqual([]);
+
+    const cold = await runCached(root, cacheDir);
+    expect(cold.issues).toEqual(ref);
+    const warm = await runCached(root, cacheDir);
+    expect(warm.issues).toEqual(ref);
+
+    // 2. Missing evidence_receipts[].evidence_path is caught identically to loadRepo
+    rmSync(join(root, "findings/FND-000001/evidence/repro.txt"));
+    const refMissing = runReference(root);
+    expect(refMissing.filter((i) => i.rule === "receipt.missing-file")).toHaveLength(2);
+    const warmMissing = await runCached(root, cacheDir);
+    expect(warmMissing.issues).toEqual(refMissing);
+  });
 });

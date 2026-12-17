@@ -102,9 +102,11 @@ export class SessionProvider implements ModelProvider {
             created.model.variant !== this.profile || !Array.isArray(rules) || rules.length !== 1 ||
             rules[0]?.action !== "*" || rules[0].resource !== "*" || rules[0].effect !== "deny") throw new Error();
         // A transient generation returns its text, usage and cost together. The queued prompt route is asynchronous.
+        // Keep system instructions and untrusted user input in separate fields so role hierarchy is preserved (SEC-33).
         generated = true;
         const { data } = await readReply(await send(path + "/generate", "POST", {
-          prompt: req.system + "\n\n" + req.user,
+          system: req.system,
+          prompt: req.user,
         }, this.profile === "review" ? 120_000 : 45_000)) as { data: Generation };
         const { text, tokens: t, cost } = data;
         // Capture each source independently before checking the result and its limits.

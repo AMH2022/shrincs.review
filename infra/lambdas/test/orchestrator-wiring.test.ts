@@ -169,6 +169,23 @@ describe("TaskApiAdapter", () => {
     expect(f.requests[0]?.headers.authorization).toBe("Bearer ghs_test");
   });
 
+  it("SEC-34: intake skips PRs with triage:* labels and deduplicates by object_id keeping the earliest canonical PR", async () => {
+    const f = fakeFetch((r) => (r.url.pathname === "/repos/shrincsnet/shrincs.review/pulls" ? jsonResponse([
+      // Newer duplicate PR #25 for FND-000010 (descending created order)
+      { number: 25, title: "dup FND-000010", body: "newer", user: { id: 99, login: "dup" }, head: { ref: "t/TASK-000001/9/FND-000010", sha: "s", repo: null }, base: { ref: "main", sha: "b" }, labels: [{ name: "state:intake" }] },
+      // Canonical earliest PR #10 for FND-000010
+      { number: 10, title: "orig FND-000010", body: "canonical", user: { id: 42, login: "orig" }, head: { ref: "t/TASK-000001/7/FND-000010", sha: "s", repo: null }, base: { ref: "main", sha: "b" }, labels: [{ name: "state:intake" }] },
+      // Newer unlabeled duplicate PR #30 for already-triaged FND-000011 -> canonical PR #11 has triage:needs-info, so FND-000011 is skipped
+      { number: 30, title: "dup FND-000011", body: "unlabeled dup", user: { id: 99, login: "dup" }, head: { ref: "t/TASK-000001/9/FND-000011", sha: "s", repo: null }, base: { ref: "main", sha: "b" }, labels: [{ name: "state:intake" }] },
+      { number: 11, title: "orig FND-000011", body: "already triaged", user: { id: 43, login: "orig2" }, head: { ref: "t/TASK-000001/8/FND-000011", sha: "s", repo: null }, base: { ref: "main", sha: "b" }, labels: [{ name: "state:intake" }, { name: "triage:needs-info" }] },
+    ]) : undefined));
+    const { gh, api } = clients(f);
+    const items = await new TaskApiAdapter({ api, github: () => gh, base: API, fetch: f }).intake();
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ object_id: "FND-000010", target: { type: "pr", number: 10 } });
+    expect(items[0]?.text.content).toContain("orig FND-000010");
+  });
+
   it("intake and queue stats read concurrently share one PR listing", async () => {
     const f = fakeFetch(
       (r) => (r.url.pathname === "/api/v1/queue" ? jsonResponse({ kinds: [{ kind: "finding-review", open_slots: 2 }] }) : undefined),

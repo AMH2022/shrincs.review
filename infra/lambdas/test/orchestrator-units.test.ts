@@ -281,6 +281,16 @@ describe("policy executor (REQ-811, §8.4)", () => {
     const paused = new PolicyExecutor(ctx({ prPause: "open-pr-threshold" }));
     expect(paused.admit({ type: "propose", sub_pass: "task-refiner", proposal: "task-split", objects: ["TASK-000001"], evidence: [] })).toBeUndefined();
     expect(reasons(paused)).toEqual(["pr-paused:open-pr-threshold"]);
+
+    // SEC-34: deduplicate (proposal, objects) within a single run even when sub-pass PR cap permits multiple PRs
+    const inp = inputs();
+    inp.intake.push({ object_id: "FND-000011", kind: "finding", target: { type: "pr", number: 6 }, labels: ["state:intake"], text: envelope("x\ny", "FND-000011", 44) });
+    const dedup = new PolicyExecutor({ ...ctx(), inputs: inp });
+    expect(dedup.admit({ type: "propose", sub_pass: "intake-triage", proposal: "duplicate-note", objects: ["FND-000010", "FND-000011"], evidence: [] })).toBeDefined();
+    expect(dedup.admit({ type: "propose", sub_pass: "intake-triage", proposal: "duplicate-note", objects: ["FND-000010", "FND-000011"], evidence: [] })).toBeUndefined();
+    expect(dedup.admit({ type: "propose", sub_pass: "intake-triage", proposal: "duplicate-note", objects: ["FND-000011", "FND-000010"], evidence: [] })).toBeUndefined();
+    expect(dedup.admitted).toHaveLength(1);
+    expect(reasons(dedup)).toEqual(["duplicate", "duplicate"]);
   });
 
   it("comment and unknown actions are dropped (REQ-817); mutating calls capped at 100", () => {

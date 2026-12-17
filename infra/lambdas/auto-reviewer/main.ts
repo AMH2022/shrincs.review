@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Random from "effect/Random";
 import * as Schedule from "effect/Schedule";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
+import { makeLogger } from "../lib/env.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import { SessionProvider, sessionSecretArn } from "../orchestrator/session.ts";
 import { BedrockProvider, type ConverseClient, type ConverseOutput } from "../orchestrator/providers.ts";
@@ -157,6 +158,26 @@ export function fetchCappedText(url: string, fetchImpl: CitationFetch = fetch): 
 export const TASK_API_TIMEOUT_MS = 25_000;
 export const TASK_API_RETRIES = 4;
 
+const logger = makeLogger({ fn: "auto-reviewer" });
+
+function emitLogLine(line: string): void {
+  if (line.startsWith("ALERT ")) {
+    logger.error(line);
+    return;
+  }
+  try {
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.msg === "string") {
+      const { msg, ...fields } = parsed;
+      logger.info(msg, fields);
+      return;
+    }
+  } catch {
+    // plain log line
+  }
+  logger.info(line);
+}
+
 let cachedClients: { region: string; base: string; bedrock: BedrockRuntimeClient; secrets: CachedSecretStore; api: TaskApiClient } | undefined;
 
 function getClients(region: string, base: string, secretArn: string) {
@@ -167,7 +188,7 @@ function getClients(region: string, base: string, secretArn: string) {
       base, secret: () => secrets.getString(secretArn),
       timeoutMs: TASK_API_TIMEOUT_MS, retries: TASK_API_RETRIES,
       onPostEventTimeout: ({ phase, retryCount, timeoutMs, elapsedMs }) => {
-        console.warn(JSON.stringify({ msg: "auto_review.report_timeout", phase, retryCount, timeoutMs, elapsedMs }));
+        logger.warn("auto_review.report_timeout", { phase, retryCount, timeoutMs, elapsedMs });
       },
     });
     cachedClients = { region, base, bedrock, secrets, api };
@@ -194,5 +215,6 @@ export async function handler(job: AutoReviewJob): Promise<Record<string, unknow
     report: async (ev) => {
       await api.postEvent(ev, autoReviewDeliveryKey(job));
     },
+    log: emitLogLine,
   });
 }

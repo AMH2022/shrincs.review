@@ -9,7 +9,7 @@ import * as Exit from "effect/Exit";
 import { envelope } from "../../../checker/src/envelope.ts";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import { parseBranch } from "../../../checker/src/pr.ts";
-import { GitHubClient, type GhPull } from "../lib/github.ts";
+import { GitHubClient, parseLink, type GhPull } from "../lib/github.ts";
 import { httpAttempt, runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
@@ -23,6 +23,20 @@ import type { GraphNodeInput, IntakeItem, OrchestratorPrStats, QueueStats, Reass
 export const PAUSE_SCOPES = new Set(["global", "orchestrator", "kind:orchestrator"]);
 const REVIEW_KINDS = new Set(["finding-review", "object-review", "statement-check"]);
 const MAX_GRAPH_NODES = 30;
+const MAX_ORCH_SEARCH_PAGES = 10; // GitHub Search API caps at 1000 results (10 * 100)
+interface GhSearchIssueItem {
+  number: number;
+  user?: { login?: string } | null;
+  labels?: { name: string }[];
+  closed_at?: string | null;
+  merged_at?: string | null;
+  pull_request?: { merged_at?: string | null } | null;
+}
+interface GhSearchIssuesPage {
+  total_count: number;
+  incomplete_results?: boolean;
+  items: GhSearchIssueItem[];
+}
 interface CatalogPage {
   tasks: { id: string; kind: string; priority: number; slots: number; active: number; fulfilled: number; state?: string; withheld?: string }[];
 }
@@ -131,14 +145,21 @@ export class TaskApiAdapter implements TaskApiPort {
       () => gh.paginateEffect<GhPull>(`/repos/${gh.repo}/pulls`, { state: "open", sort: "created", direction: "desc" }, undefined, 2),
       () => gh.paginate<GhPull>(`/repos/${gh.repo}/pulls`, { state: "open", sort: "created", direction: "desc" }, undefined, 2),
     );
-    const out: IntakeItem[] = [];
+    const byObject = new Map<string, IntakeItem>();
     for (const p of pulls) {
       const labels = (p.labels ?? []).map((l) => l.name);
       const b = parseBranch(p.head.ref);
       if (!labels.includes("state:intake") || b?.kind !== "finding" || !isFindingId(b.finding) || !isPosInt(p.number)) continue;
-      out.push({ object_id: b.finding, kind: "finding", target: { type: "pr", number: p.number }, labels, text: envelope(`${p.title}\n${p.body ?? ""}`, b.finding, isPosInt(p.user?.id) ? p.user.id : null) });
+      // Deduplicate by object_id keeping the canonical (earliest / lowest-numbered) PR.
+      const existing = byObject.get(b.finding);
+      if (existing && existing.target.number <= p.number) continue;
+      byObject.set(b.finding, {
+        object_id: b.finding, kind: "finding", target: { type: "pr", number: p.number }, labels,
+        text: envelope(`${p.title}\n${p.body ?? ""}`, b.finding, isPosInt(p.user?.id) ? p.user.id : null),
+      });
     }
-    return out;
+    // Skip canonical PRs that already carry a triage:* label.
+    return [...byObject.values()].filter((item) => !item.labels.some((l) => l.startsWith("triage:")));
   });
 
   private readonly runIntake = Effect.fn("TaskApiAdapter.intake")(function* (
@@ -358,33 +379,54 @@ export class GithubAdapter implements GithubPort {
     windowDays: number,
   ): Effect.fn.Return<OrchestratorPrStats, unknown> {
     const gh = self.gh;
-    const repoLower = gh.repo.toLowerCase();
-    const pullsPath = `/repos/${gh.repo}/pulls`;
-    const isOrch = (p: GhPull) =>
-      p.head.ref.startsWith("orchestrator/") &&
-      p.head.repo?.full_name?.toLowerCase() === repoLower &&
-      p.user?.login === "shrincs-review-orchestrator[bot]";
-    const openPulls = yield* dispatchNativeEffect(
-      typeof gh.paginateEffect === "function",
-      gh.paginate,
-      defaultGhPaginate,
-      () => gh.paginateEffect<GhPull>(pullsPath, { state: "open" }, undefined, 3),
-      () => gh.paginate<GhPull>(pullsPath, { state: "open" }, undefined, 3),
-    );
-    const open = openPulls.filter(isOrch).length;
+    const baseQuery = `repo:${gh.repo} is:pr author:app/shrincs-review-orchestrator`;
+    const isOrch = (p: GhSearchIssueItem) => p.user?.login === "shrincs-review-orchestrator[bot]";
+
+    // SEC-34: Query orchestrator PRs directly via GitHub Search API (not unfiltered /pulls)
+    // and fail closed if results are incomplete or truncated.
+    const searchAll = Effect.fnUntraced(function* (q: string): Effect.fn.Return<GhSearchIssueItem[], unknown> {
+      const itemsByNumber = new Map<number, GhSearchIssueItem>();
+      let next: string | undefined;
+      let expectedTotal = 0;
+      for (let page = 0; page < MAX_ORCH_SEARCH_PAGES; page++) {
+        const reqOpts = next ? { url: next } : { query: { q, per_page: 100, sort: "updated", order: "desc" } };
+        const r = yield* dispatchNativeEffect(
+          typeof gh.requestEffect === "function",
+          gh.request,
+          defaultGhRequest,
+          () => gh.requestEffect<GhSearchIssuesPage>("GET", "/search/issues", reqOpts),
+          () => gh.request<GhSearchIssuesPage>("GET", "/search/issues", reqOpts),
+        );
+        const body = r.data;
+        if (!body || typeof body.total_count !== "number" || !Number.isInteger(body.total_count) || body.total_count < 0 || !Array.isArray(body.items)) {
+          return yield* Effect.fail(new Error("orchestratorPrStats: malformed search response"));
+        }
+        if (body.incomplete_results) {
+          return yield* Effect.fail(new Error("orchestratorPrStats: GitHub search returned incomplete_results"));
+        }
+        expectedTotal = Math.max(expectedTotal, body.total_count);
+        for (const item of body.items) {
+          if (isPosInt(item?.number)) itemsByNumber.set(item.number, item);
+        }
+        next = parseLink(r.headers?.get("link") ?? null).next;
+        if (!next || body.items.length === 0) break;
+      }
+      if (next || itemsByNumber.size < expectedTotal) {
+        return yield* Effect.fail(new Error(`orchestratorPrStats: truncated search results (${itemsByNumber.size}/${expectedTotal})`));
+      }
+      return [...itemsByNumber.values()];
+    });
+
+    const openItems = yield* searchAll(`${baseQuery} is:open`);
+    const open = openItems.filter(isOrch).length;
     const since = (yield* Clock.currentTimeMillis) - windowDays * 86_400_000;
-    const closedPulls = yield* dispatchNativeEffect(
-      typeof gh.paginateEffect === "function",
-      gh.paginate,
-      defaultGhPaginate,
-      () => gh.paginateEffect<GhPull & { closed_at?: string | null; merged_at?: string | null }>(pullsPath, { state: "closed", sort: "updated", direction: "desc" }, undefined, 3),
-      () => gh.paginate<GhPull & { closed_at?: string | null; merged_at?: string | null }>(pullsPath, { state: "closed", sort: "updated", direction: "desc" }, undefined, 3),
-    );
-    const closed = closedPulls.filter((p) => isOrch(p) && p.closed_at && Date.parse(p.closed_at) >= since);
+    const sinceDate = new Date(since).toISOString().slice(0, 10);
+    const closedItems = yield* searchAll(`${baseQuery} is:closed closed:>=${sinceDate}`);
+    const closed = closedItems.filter((p) => isOrch(p) && p.closed_at && Date.parse(p.closed_at) >= since);
     // REQ-816: bait/moot closures are excluded; any other unmerged close counts as rejected.
-    const excluded = (p: GhPull) => (p.labels ?? []).some((l) => /moot|bait/.test(l.name));
+    const excluded = (p: GhSearchIssueItem) => (p.labels ?? []).some((l) => /moot|bait/.test(l.name));
     const decided = closed.filter((p) => !excluded(p));
-    const approved = decided.filter((p) => p.merged_at).length;
+    const approved = decided.filter((p) => Boolean(p.pull_request?.merged_at ?? p.merged_at)).length;
     return { open, approved, rejected_as_malfunction: decided.length - approved };
   });
 

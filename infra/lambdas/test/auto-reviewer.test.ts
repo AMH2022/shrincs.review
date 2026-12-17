@@ -1,7 +1,7 @@
 import { designationEffect, envelope, hasUnverifiedExecutionCaveat, mergePanelVotes, parseAutoReviewOutput, REASONING_MAX_WORDS, RETRY_NOTE, shortModelName, type AutoReviewJob } from "@shrincs/checker";
 import { describe, expect, it, vi } from "vitest";
-import { handle, MODEL_CALL_REJECTED, type PanelMember } from "../auto-reviewer/handler.ts";
-import { DEFAULT_PANEL, panelModels } from "../auto-reviewer/main.ts";
+import { capTotalExcerptBytes, classifyProviderError, handle, MAX_TOTAL_EXCERPT_BYTES, MODEL_CALL_REJECTED, type PanelMember } from "../auto-reviewer/handler.ts";
+import { DEFAULT_PANEL, panelModels, PRICES } from "../auto-reviewer/main.ts";
 import { fakeFetch, jsonResponse } from "../lib/fakes.ts";
 import type { ModelProvider } from "../orchestrator/providers.ts";
 import { SessionProvider } from "../orchestrator/session.ts";
@@ -111,10 +111,13 @@ it("charges both attempts and propagates the original report failure without ret
 });
 
 it.each([[400, 0, MODEL_CALL_REJECTED], [500, 10, "model call failed"]] as const)(
-  "does not retry a provider %i", async (httpStatusCode, cost_micros, prefix) => {
+  "does not retry a provider %i and strips raw SDK error messages", async (httpStatusCode, cost_micros, prefix) => {
     const deps = setup();
-    deps.provider.complete.mockRejectedValue(Object.assign(new Error("refused"), { $metadata: { httpStatusCode } }));
-    expect(await handle(job, deps)).toMatchObject({ ok: false, cost_micros, error: `${prefix}: Error: refused` });
+    deps.provider.complete.mockRejectedValue(Object.assign(new Error("refused arn:aws:sts::123456789012:assumed-role/secret"), { $metadata: { httpStatusCode } }));
+    const ev = await handle(job, deps);
+    expect(ev).toMatchObject({ ok: false, cost_micros, error: `${prefix}: Error (HTTP ${httpStatusCode})` });
+    expect(String(ev.error)).not.toContain("123456789012");
+    expect(String(ev.error)).not.toContain("arn:aws");
     expect(deps.provider.complete).toHaveBeenCalledTimes(1);
   },
 );
@@ -136,7 +139,7 @@ it.each([
   });
   const provider = new SessionProvider(job.model, async () => "review:private-credential", transport, "review");
   const result = await handle({ ...job, budget_micros: 30_000 }, { ...deps, provider });
-  expect(result).toMatchObject({ ok: false, cost_micros, error: "model call failed: Error: session execution failed" });
+  expect(result).toMatchObject({ ok: false, cost_micros, error: "model call failed: SessionFailure" });
   expect(result).not.toHaveProperty("result");
   expect(deps.report).toHaveBeenCalledOnce();
   expect(deps.report).toHaveBeenCalledWith(result);
@@ -447,5 +450,136 @@ describe("cheapest-first review panel", () => {
       expect(designationEffect("finding", v === "valid" ? "critical" : null, v, { claimedSeverity: "critical" }), `${v} critical`).toBe("provisional");
       expect(designationEffect("finding", v === "valid" ? "medium" : null, v, { claimedSeverity: "medium" }), `${v} medium`).toBe("decides");
     }
+  });
+
+  it("SEC-35: enforces total excerpt byte cap (120 KB) so 20 x 40 KB citations fit Kimi budget", async () => {
+    const citations = Array.from({ length: 20 }, (_, i) => ({
+      pin: `PIN-${i}`, path: `big-${i}.ts`, repo: "org/repo", commit: "a".repeat(40),
+    }));
+    const bigFile = "x".repeat(40_000);
+    const complete = vi.fn<ModelProvider["complete"]>().mockResolvedValue(answer(JSON.stringify({
+      ...baseOut,
+      citations: citations.map((c) => ({ pin: c.pin, path: c.path, check: "supports" })),
+    })));
+    const kimiPrice = PRICES["bedrock:global.moonshotai.kimi-k3.1"]!;
+    const ev = await handle(
+      { ...findingJob, budget_micros: 2_000_000, citations },
+      {
+        provider: { name: "bedrock", model: "global.moonshotai.kimi-k3.1", complete },
+        price: kimiPrice,
+        maxOutputTokens: 16_000,
+        fetchText: async () => bigFile,
+        report: async () => {},
+        log: () => {},
+      },
+    );
+    expect(ev.ok).toBe(true);
+    expect(complete).toHaveBeenCalledOnce();
+    const sentPrompt = complete.mock.calls[0]![0].user;
+    // 20 citations capped to 120 KB total + envelope overhead stays far below 800 KB
+    expect(Buffer.byteLength(sentPrompt, "utf8")).toBeLessThan(160_000);
+
+    // Fair-share water-filling keeps small excerpts whole while trimming large ones
+    const mixed = capTotalExcerptBytes([
+      { pin: "P1", repo: "o/r", commit: "a".repeat(40), path: "small.ts", found: true, text: "small" },
+      { pin: "P2", repo: "o/r", commit: "a".repeat(40), path: "big1.ts", found: true, text: "a".repeat(80_000) },
+      { pin: "P3", repo: "o/r", commit: "a".repeat(40), path: "big2.ts", found: true, text: "b".repeat(80_000) },
+    ]);
+    expect(mixed[0]!.text).toBe("small");
+    const totalBytes = mixed.reduce((sum, e) => sum + Buffer.byteLength(e.text, "utf8"), 0);
+    expect(totalBytes).toBeLessThanOrEqual(MAX_TOTAL_EXCERPT_BYTES);
+  });
+
+  it("SEC-35: normalizes c.lines when matching missing excerpts and downgrades valid verdict on all not-found or any contradicts", async () => {
+    const twoRanges = [
+      { pin: "PIN-1", path: "a.ts", lines: "1-2", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "99-100", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    // File has only 5 lines -> range 1-2 found, range 99-100 NOT found.
+    // Model formats lines as "L99-L100" and claims "supports"; must still be marked "not-found".
+    const single = member("global.amazon.ergo-1.0", {
+      ...baseOut,
+      citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "L1-L2", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L99-L100", check: "supports" },
+      ],
+    });
+    const evPartial = await handle(
+      { ...findingJob, citations: twoRanges },
+      { provider: single.provider, price, maxOutputTokens: 10, fetchText: async () => "1\n2\n3\n4\n5\n", report: async () => {}, log: () => {} },
+    );
+    expect(evPartial).toMatchObject({
+      ok: true,
+      result: {
+        verdict: "valid",
+        severity: "low",
+        citations: [
+          { pin: "PIN-1", path: "a.ts", lines: "L1-L2", check: "supports" },
+          { pin: "PIN-1", path: "a.ts", lines: "L99-L100", check: "not-found" },
+        ],
+      },
+    });
+
+    // When ALL citations are not-found, valid verdict is deterministically downgraded to needs-info with severity: null
+    const allMissingModel = member("global.amazon.ergo-1.0", {
+      ...baseOut,
+      citations: [{ pin: "PIN-1", path: "a.ts", check: "supports" }],
+    });
+    const evAllMissing = await handle(
+      findingJob,
+      { provider: allMissingModel.provider, price, maxOutputTokens: 10, fetchText: async () => null, report: async () => {}, log: () => {} },
+    );
+    expect(evAllMissing).toMatchObject({
+      ok: true,
+      result: { verdict: "needs-info", severity: null, citations: [{ pin: "PIN-1", path: "a.ts", check: "not-found" }] },
+    });
+
+    // When ANY citation is contradicts, valid verdict is deterministically downgraded to needs-info with severity: null
+    const contradictsModel = member("global.amazon.ergo-1.0", {
+      ...baseOut,
+      citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "contradicts" },
+      ],
+    });
+    const evContradicts = await handle(
+      {
+        ...findingJob,
+        citations: [
+          { pin: "PIN-1", path: "a.ts", lines: "1-2", repo: "org/repo", commit: "a".repeat(40) },
+          { pin: "PIN-1", path: "a.ts", lines: "3-4", repo: "org/repo", commit: "a".repeat(40) },
+        ],
+      },
+      { provider: contradictsModel.provider, price, maxOutputTokens: 10, fetchText: async () => "1\n2\n3\n4\n5\n", report: async () => {}, log: () => {} },
+    );
+    expect(evContradicts).toMatchObject({
+      ok: true,
+      result: { verdict: "needs-info", severity: null },
+    });
+
+    // Empty citations array must NOT vacuously downgrade valid object reviews
+    const noCitModel = member("global.amazon.ergo-1.0", { ...baseOut, severity: null, citations: [] });
+    const evNoCit = await handle(
+      { ...job, citations: [] },
+      { provider: noCitModel.provider, price, maxOutputTokens: 10, fetchText: async () => null, report: async () => {}, log: () => {} },
+    );
+    expect(evNoCit).toMatchObject({ ok: true, result: { verdict: "valid", severity: null } });
+  });
+
+  it("strips raw AWS/Bedrock SDK messages (account IDs, ARNs) from ev.error via classifyProviderError", async () => {
+    const awsErr = Object.assign(
+      new Error("User: arn:aws:sts::999988887777:assumed-role/shrincs-review-auto-reviewer/i-1 is not authorized"),
+      { name: "AccessDeniedException", $fault: "client", $metadata: { httpStatusCode: 403 } },
+    );
+    expect(classifyProviderError(awsErr)).toBe("AccessDeniedException (HTTP 403)");
+    const m = member("global.amazon.ergo-1.0", null, awsErr);
+    const ev = await handle(findingJob, { provider: m.provider, price, maxOutputTokens: 10, fetchText: async () => "code", report: async () => {}, log: () => {} });
+    expect(ev).toMatchObject({
+      ok: false,
+      cost_micros: 0,
+      error: `${MODEL_CALL_REJECTED}: AccessDeniedException (HTTP 403)`,
+    });
+    expect(String(ev.error)).not.toContain("999988887777");
+    expect(String(ev.error)).not.toContain("arn:aws");
   });
 });

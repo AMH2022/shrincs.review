@@ -46,6 +46,80 @@ export const MODEL_CALL_REJECTED = "model call rejected before inference (nothin
 
 const MAX_EXCERPT_LINES = 400;
 const MAX_EXCERPT_BYTES = 40_000;
+export const MAX_TOTAL_EXCERPT_BYTES = 120_000;
+const SAFE_ERR_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const SAFE_ERR_CODE = /^[A-Z0-9_]{2,32}$/;
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "\n... [truncated]";
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const target = maxBytes > suffixBytes ? maxBytes - suffixBytes : maxBytes;
+  const buf = Buffer.from(text, "utf8");
+  let end = target;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  const cut = buf.subarray(0, end).toString("utf8");
+  return maxBytes > suffixBytes ? cut + suffix : cut;
+}
+
+/** Dynamically trim per-excerpt budgets so total cited bytes never exceed `maxTotalBytes` (SEC-35). */
+export function capTotalExcerptBytes(excerpts: CitationExcerpt[], maxTotalBytes = MAX_TOTAL_EXCERPT_BYTES): CitationExcerpt[] {
+  const sizes = excerpts.map((e) => (e.found ? Buffer.byteLength(e.text, "utf8") : 0));
+  const total = sizes.reduce((a, b) => a + b, 0);
+  if (total <= maxTotalBytes) return excerpts;
+
+  const foundIndices = excerpts.map((_, i) => i).filter((i) => excerpts[i]!.found && sizes[i]! > 0);
+  if (foundIndices.length === 0) return excerpts;
+  const sorted = [...foundIndices].sort((a, b) => sizes[a]! - sizes[b]!);
+  let remaining = maxTotalBytes;
+  let fairCap = 0;
+  for (let k = 0; k < sorted.length; k++) {
+    const share = Math.floor(remaining / (sorted.length - k));
+    const sz = sizes[sorted[k]!]!;
+    if (sz <= share) {
+      remaining -= sz;
+    } else {
+      fairCap = share;
+      break;
+    }
+  }
+  return excerpts.map((e, i) => {
+    if (!e.found || sizes[i]! <= fairCap) return e;
+    return { ...e, text: truncateUtf8(e.text, fairCap) };
+  });
+}
+
+function normalizeLineRange(lines: string | undefined): string {
+  if (!lines) return "";
+  const compact = lines.replace(/[\u2013\u2014]/g, "-").trim().replace(/\s+/g, "").replace(/L(?=\d)/gi, "");
+  const m = /^(\d+)(?:-(\d+))?$/.exec(compact);
+  if (!m) return compact;
+  const a = Number(m[1]);
+  const b = Number(m[2] ?? m[1]);
+  return a === b ? `${a}` : `${a}-${b}`;
+}
+
+/** Bounded classified error label without raw SDK `e.message` (prevents AWS Account ID / ARN leaks to public audit). */
+export function classifyProviderError(e: unknown): string {
+  if (!e || typeof e !== "object") return "Error";
+  const obj = e as { name?: unknown; code?: unknown; $fault?: unknown; $metadata?: { httpStatusCode?: unknown }; constructor?: { name?: unknown } };
+  let name = typeof obj.name === "string" && SAFE_ERR_NAME.test(obj.name) ? obj.name : "Error";
+  if (name === "Error" && typeof obj.constructor?.name === "string" && obj.constructor.name !== "Error" && SAFE_ERR_NAME.test(obj.constructor.name)) {
+    name = obj.constructor.name;
+  }
+  const qualifiers: string[] = [];
+  const status = obj.$metadata?.httpStatusCode;
+  if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) {
+    qualifiers.push(`HTTP ${status}`);
+  } else if (obj.$fault === "client" || obj.$fault === "server") {
+    qualifiers.push(`${obj.$fault}-fault`);
+  }
+  if (typeof obj.code === "string" && SAFE_ERR_CODE.test(obj.code)) {
+    qualifiers.push(obj.code);
+  }
+  return (qualifiers.length > 0 ? `${name} (${qualifiers.join(", ")})` : name).slice(0, 100);
+}
 
 export function rawUrl(c: CitationRef): string {
   const path = c.path.split("/").map(encodeURIComponent).join("/");
@@ -56,7 +130,7 @@ export function rawUrl(c: CitationRef): string {
 export function excerpt(c: CitationRef, text: string | null): CitationExcerpt {
   if (text === null) return { ...c, found: false, text: "", note: "path not found at the pinned commit" };
   const lines = text.split("\n");
-  if (!c.lines) return { ...c, found: true, text: lines.slice(0, MAX_EXCERPT_LINES).join("\n").slice(0, MAX_EXCERPT_BYTES) };
+  if (!c.lines) return { ...c, found: true, text: truncateUtf8(lines.slice(0, MAX_EXCERPT_LINES).join("\n"), MAX_EXCERPT_BYTES) };
   const m = /^(\d+)(?:-(\d+))?$/.exec(c.lines);
   if (!m) return { ...c, found: false, text: "", note: `malformed line range ${c.lines}` };
   const a = Number(m[1]);
@@ -64,7 +138,7 @@ export function excerpt(c: CitationRef, text: string | null): CitationExcerpt {
   if (a < 1 || b < a || b > lines.length) return { ...c, found: false, text: "", note: `line range ${c.lines} outside the file (${lines.length} lines)` };
   const from = Math.max(1, a - 3);
   const to = Math.min(lines.length, b + 3, from + MAX_EXCERPT_LINES - 1);
-  const body = lines.slice(from - 1, to).map((l, i) => `${from + i}: ${l}`).join("\n").slice(0, MAX_EXCERPT_BYTES);
+  const body = truncateUtf8(lines.slice(from - 1, to).map((l, i) => `${from + i}: ${l}`).join("\n"), MAX_EXCERPT_BYTES);
   return { ...c, found: true, text: body };
 }
 
@@ -131,10 +205,10 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
         try: () => provider.complete(req),
         catch: (e) => {
           inFlight -= worst;
-          const msg = `${String((e as Error).name ?? "Error")}: ${String((e as Error).message)}`.slice(0, 200);
-          if (rejectedBeforeInference(e)) return `${MODEL_CALL_REJECTED}: ${msg}`;
+          const detail = classifyProviderError(e);
+          if (rejectedBeforeInference(e)) return `${MODEL_CALL_REJECTED}: ${detail}`;
           spent += uncertainMicros(e, price, worst);
-          return `model call failed: ${msg}`;
+          return `model call failed: ${detail}`;
         },
       });
       inFlight -= worst;
@@ -152,7 +226,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
   });
 
   const review = Effect.gen(function* () {
-    const excerpts = yield* fetchExcerpts(job.citations, deps);
+    const excerpts = capTotalExcerptBytes(yield* fetchExcerpts(job.citations, deps));
     const user = buildAutoReviewPrompt(job, excerpts);
     let output: AutoReviewOutput;
     if (panel.length === 1) {
@@ -191,17 +265,23 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
       output = merged.value;
     }
     // Excerpts that were not found are recorded as such whatever the model said.
-    const result = {
-      ...output,
-      citations: output.citations.map((c) => {
-        const match = excerpts.find((e) => e.pin === c.pin && e.path === c.path && (e.lines ?? "") === (c.lines ?? ""))
-          ?? excerpts.find((e) => e.pin === c.pin && e.path === c.path);
-        if (match?.found !== false) return c;
-        const missing = { ...c, check: "not-found" as const };
-        delete missing.panel_counts;
-        return missing;
-      }),
-    };
+    // Normalize `c.lines` before matching so "L10-L20" matches "10-20" (SEC-35).
+    const citations = output.citations.map((c) => {
+      const normLines = normalizeLineRange(c.lines);
+      const match = excerpts.find((e) => e.pin === c.pin && e.path === c.path && normalizeLineRange(e.lines) === normLines)
+        ?? excerpts.find((e) => e.pin === c.pin && e.path === c.path && e.found === false)
+        ?? excerpts.find((e) => e.pin === c.pin && e.path === c.path);
+      if (match?.found !== false) return c;
+      const missing = { ...c, check: "not-found" as const };
+      delete missing.panel_counts;
+      return missing;
+    });
+    // SEC-35: Deterministically downgrade `valid` to `needs-info` when all citations are `not-found` or any is `contradicts`.
+    const allNotFound = citations.length > 0 && citations.every((c) => c.check === "not-found");
+    const anyContradicts = citations.some((c) => c.check === "contradicts");
+    const result: AutoReviewOutput = output.verdict === "valid" && (allNotFound || anyContradicts)
+      ? { ...output, verdict: "needs-info", severity: null, citations }
+      : { ...output, citations };
     return { ok: true, result, input_citations: job.citations, attempts: calls };
   });
   const outcome = await Effect.runPromise(Effect.match(review, {
