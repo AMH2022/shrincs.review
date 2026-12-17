@@ -249,7 +249,9 @@ describe("hostctl", () => {
     const transport: typeof fetch = async (input, init) => {
       streamedUrl = String(input);
       streamedHeaders = (init?.headers ?? {}) as Record<string, string>;
-      const reader = (init?.body as ReadableStream<Uint8Array>).getReader();
+      const body = init?.body as ReadableStream<Uint8Array> | undefined;
+      if (!body) throw new Error("streamed upload sent no request body");
+      const reader = body.getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
