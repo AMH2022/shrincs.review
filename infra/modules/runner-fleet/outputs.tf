@@ -10,6 +10,10 @@ output "jobs_dlq_name" {
   value = aws_sqs_queue.jobs_dlq.name
 }
 
+output "collector_dlq_name" {
+  value = aws_sqs_queue.collector_dlq.name
+}
+
 output "jobs_queue_name" {
   value = aws_sqs_queue.jobs.name
 }
@@ -47,7 +51,7 @@ output "function_names" {
 }
 
 output "queue_names" {
-  value = [aws_sqs_queue.jobs.name, aws_sqs_queue.jobs_dlq.name]
+  value = [aws_sqs_queue.jobs.name, aws_sqs_queue.jobs_dlq.name, aws_sqs_queue.collector_dlq.name]
 }
 
 output "all_function_names" {

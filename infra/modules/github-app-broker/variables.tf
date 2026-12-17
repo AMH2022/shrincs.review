@@ -181,9 +181,30 @@ variable "token_cache_seconds" {
 }
 
 variable "broker_reserved_concurrency" {
-  description = "-1 = unreserved."
+  description = "Default dedicated reserved concurrency for each GitHub App token broker not listed in broker_reserved_concurrency_overrides (prevents unreserved-pool deadlock)."
   type        = number
-  default     = -1
+  default     = 2
+  validation {
+    condition     = var.broker_reserved_concurrency == -1 || var.broker_reserved_concurrency >= 1
+    error_message = "broker_reserved_concurrency must be -1 (unreserved) or at least 1."
+  }
+}
+
+variable "broker_reserved_concurrency_overrides" {
+  description = "Per-broker dedicated reserved concurrency overrides for high-throughput or critical callers."
+  type        = map(number)
+  default = {
+    hygiene        = 10
+    merge          = 5
+    "hygiene-read" = 5
+    collector      = 5
+    reporter       = 5
+    train          = 5
+  }
+  validation {
+    condition     = alltrue([for v in values(var.broker_reserved_concurrency_overrides) : v >= 1])
+    error_message = "Every broker_reserved_concurrency_overrides value must be at least 1."
+  }
 }
 
 variable "jobs_queue_arn" {
@@ -222,6 +243,16 @@ variable "webhook_reserved_concurrency" {
   description = "03 §2.3 D webhook flow step 1 (raised from 20 to 100 for high-volume review bursts; account limit 400)."
   type        = number
   default     = 100
+}
+
+variable "hygiene_reserved_concurrency" {
+  description = "Reserved concurrency cap for the 8 GiB hygiene Lambda so burst traffic cannot starve brokers or exhaust the account's unreserved concurrency pool."
+  type        = number
+  default     = 50
+  validation {
+    condition     = var.hygiene_reserved_concurrency >= 1
+    error_message = "hygiene_reserved_concurrency must be at least 1."
+  }
 }
 
 variable "merge_queue_reserved_concurrency" {

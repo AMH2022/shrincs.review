@@ -11,7 +11,7 @@ import * as Cause from "effect/Cause";
 import { afterAll, describe, expect, it } from "vitest";
 import { bypassProxy, getCredentials, proxyFor, s3ObjectUrl, s3Put, type Fetch } from "../../infra/host/src/aws.ts";
 import { parseEnvFile, parseSecretArns, renderSecretsEnv } from "../../infra/host/src/envfile.ts";
-import { cleanSnapshotTmp, exportAndUpload, fetchSecrets, makeSnapshot, planUploads, retainUntil, secretsBackoffMs, snapshot, snapshotKey } from "../../infra/host/src/hostctl.ts";
+import { cleanSnapshotTmp, exportAndUpload, fetchSecrets, makeSnapshot, makeSnapshotFile, planUploads, retainUntil, secretsBackoffMs, snapshot, snapshotKey } from "../../infra/host/src/hostctl.ts";
 import { sign, signingKey } from "../../infra/host/src/sigv4.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "host-aws-test-"));
@@ -200,7 +200,7 @@ describe("hostctl", () => {
     const dataDir = join(tmp, "cleanup-data");
     const tmpDir = join(dataDir, "tmp");
     mkdirSync(tmpDir, { recursive: true });
-    for (const stale of ["snapshot-1000.sqlite", "snapshot-1000.sqlite-journal", "snapshot-1001.sqlite-wal", "snapshot-1001.sqlite-shm"]) {
+    for (const stale of ["snapshot-1000.sqlite", "snapshot-1000.sqlite-journal", "snapshot-1001.sqlite-wal", "snapshot-1001.sqlite-shm", "snapshot-1002.sqlite.zst"]) {
       writeFileSync(join(tmpDir, stale), "leftover");
     }
     writeFileSync(join(tmpDir, "keep.txt"), "unrelated");
@@ -222,6 +222,66 @@ describe("hostctl", () => {
     db.close();
     expect(readdirSync(tmpDir)).toEqual(["keep.txt"]);
     expect(cleanSnapshotTmp(join(dataDir, "missing-tmp"))).toBe(0);
+  });
+
+  it("streams zstd compression to disk and streams snapshot PUT upload without buffering in memory", async () => {
+    const dataDir = join(tmp, "stream-data");
+    mkdirSync(dataDir, { recursive: true });
+    const dbPath = join(dataDir, "api.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);");
+    const ins = db.prepare("INSERT INTO items (body) VALUES (?)");
+    for (let i = 0; i < 200; i++) ins.run(`row-${i}-payload`);
+
+    const scratch = join(dataDir, "tmp", "snapshot-direct.sqlite");
+    const compressed = await makeSnapshotFile(dbPath, scratch);
+    expect(existsSync(scratch)).toBe(false); // uncompressed copy removed immediately after streaming compression
+    expect(existsSync(compressed.zstPath)).toBe(true);
+    expect(compressed.bytes).toBeGreaterThan(0);
+    expect(compressed.md5Base64).toMatch(/^[A-Za-z0-9+/]+=*$/);
+    expect(compressed.sha256Hex).toMatch(/^[0-9a-f]{64}$/);
+    rmSync(compressed.zstPath, { force: true });
+
+    const { f } = fakeAws();
+    let streamedUrl = "";
+    let streamedHeaders: Record<string, string> = {};
+    const streamedChunks: Uint8Array[] = [];
+    const transport: typeof fetch = async (input, init) => {
+      streamedUrl = String(input);
+      streamedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      const reader = (init?.body as ReadableStream<Uint8Array>).getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) streamedChunks.push(value);
+      }
+      return new Response("", { status: 200 });
+    };
+
+    const now = new Date("2026-12-17T13:30:00Z");
+    const url = await snapshot(
+      { AWS_REGION: "us-east-1", DB_PATH: dbPath, BACKUP_BUCKET: "shrincs-review-backups-123" },
+      f,
+      now,
+      { streamUpload: true, transport },
+    );
+    db.close();
+
+    expect(url).toBe(`s3://shrincs-review-backups-123/${snapshotKey(now)}`);
+    expect(streamedUrl).toContain(snapshotKey(now));
+    const body = Buffer.concat(streamedChunks);
+    expect(Number(streamedHeaders["content-length"])).toBe(body.length);
+    expect(streamedHeaders["content-md5"]).toBe(createHash("md5").update(body).digest("base64"));
+    expect(streamedHeaders["x-amz-content-sha256"]).toBe(createHash("sha256").update(body).digest("hex"));
+    expect(streamedHeaders["x-amz-object-lock-mode"]).toBe("GOVERNANCE");
+    expect(streamedHeaders["if-none-match"]).toBe("*");
+
+    const restored = join(tmp, "restored-stream.sqlite");
+    writeFileSync(restored, zstdDecompressSync(body));
+    const r = new DatabaseSync(restored, { readOnly: true });
+    expect(r.prepare("SELECT COUNT(*) AS n FROM items").get()).toEqual({ n: 200 });
+    r.close();
+    expect(readdirSync(join(dataDir, "tmp"))).toEqual([]);
   });
 
   /** What `shrincs-api ctl export` leaves: content-addressed files and the manifest that names them. `status` is new every time. */

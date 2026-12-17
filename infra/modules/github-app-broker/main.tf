@@ -160,8 +160,9 @@ locals {
     "webhook-ingest" = { memory = 512, timeout = 60, reserved = var.webhook_reserved_concurrency }
     # Raised 2026-12-15 to 8192 MB: with the merge train asking for verdicts 10 PRs at a time (ADR 5098) a typical
     # invocation used 1,900 MB and some reached 3,070/3,072 MB and died with Runtime.OutOfMemory; the train then
-    # parks those PRs for two minutes, and verdicts took one to two minutes.
-    hygiene       = { memory = 8192, timeout = 300, reserved = -1 }
+    # parks those PRs for two minutes, and verdicts took one to two minutes. Capped via hygiene_reserved_concurrency
+    # so burst traffic cannot consume the unreserved pool and deadlock broker-* calls.
+    hygiene       = { memory = 8192, timeout = 300, reserved = var.hygiene_reserved_concurrency }
     "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
     reconciler    = { memory = 512, timeout = 300, reserved = 1 }
     sweeper       = { memory = 1024, timeout = 600, reserved = 1 }
@@ -440,7 +441,7 @@ resource "aws_lambda_function" "broker" {
   architectures                  = ["arm64"]
   memory_size                    = 256
   timeout                        = 30
-  reserved_concurrent_executions = var.broker_reserved_concurrency
+  reserved_concurrent_executions = lookup(var.broker_reserved_concurrency_overrides, each.key, var.broker_reserved_concurrency)
 
   environment {
     # infra/lambdas/broker/main.ts: BROKER_SCOPE is required unless BROKER_MODE=reconciler.

@@ -104,6 +104,8 @@ locals {
   ))
 
   user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
+    region                 = var.region
+    log_group_name         = aws_cloudwatch_log_group.api.name
     proxy_url              = var.proxy_url
     no_proxy               = local.no_proxy
     packages               = var.api_apt_packages

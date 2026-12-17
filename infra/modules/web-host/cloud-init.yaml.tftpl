@@ -80,7 +80,174 @@ write_files:
     owner: root:root
     permissions: "0755"
     content: ${jsonencode(check_no_ssh_script)}
+  # Journal ALERT marker shipper: follows _SYSTEMD_UNIT=shrincs-api.service across restarts and ships ONLY the
+  # sanitized marker strings (ALERT api-worker-failed / ALERT api-shutdown-failed) to CloudWatch Logs through the
+  # egress proxy, keeping all error details local (infra/host/README.md). Zero external packages required.
+  - path: /usr/local/sbin/shrincs-alert-shipper
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env python3
+      import datetime, hashlib, hmac, json, os, re, subprocess, sys, time, urllib.error, urllib.request
+
+      REGION = os.environ["AWS_REGION"]
+      LOG_GROUP = os.environ["LOG_GROUP_NAME"]
+      CURSOR_FILE = os.environ.get("CURSOR_FILE", "/var/lib/shrincs-alert-shipper/cursor")
+      ALERT_RE = re.compile(r"^ALERT api-(worker-failed |shutdown-failed:)")
+      DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+      def imds_get(path, token):
+          req = urllib.request.Request(f"http://169.254.169.254{path}", headers={"x-aws-ec2-metadata-token": token})
+          with DIRECT.open(req, timeout=5) as r:
+              return r.read().decode("utf-8").strip()
+
+      def imds_token():
+          req = urllib.request.Request(
+              "http://169.254.169.254/latest/api/token",
+              method="PUT",
+              headers={"x-aws-ec2-metadata-token-ttl-seconds": "300"},
+          )
+          with DIRECT.open(req, timeout=5) as r:
+              return r.read().decode("utf-8").strip()
+
+      def get_creds_and_id():
+          tok = imds_token()
+          iid = imds_get("/latest/meta-data/instance-id", tok)
+          role = imds_get("/latest/meta-data/iam/security-credentials/", tok).splitlines()[0].strip()
+          creds = json.loads(imds_get(f"/latest/meta-data/iam/security-credentials/{role}", tok))
+          return iid, creds["AccessKeyId"], creds["SecretAccessKey"], creds["Token"]
+
+      def sign_key(secret, datestamp, region, service):
+          k = ("AWS4" + secret).encode("utf-8")
+          for part in (datestamp, region, service, "aws4_request"):
+              k = hmac.new(k, part.encode("utf-8"), hashlib.sha256).digest()
+          return k
+
+      def cw_call(op, payload, creds):
+          ak, sk, st = creds
+          host = f"logs.{REGION}.amazonaws.com"
+          body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+          now = datetime.datetime.now(datetime.timezone.utc)
+          amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+          date_stamp = now.strftime("%Y%m%d")
+          payload_hash = hashlib.sha256(body).hexdigest()
+          headers = {
+              "content-type": "application/x-amz-json-1.1",
+              "host": host,
+              "x-amz-date": amz_date,
+              "x-amz-security-token": st,
+              "x-amz-target": f"Logs_20140328.{op}",
+          }
+          signed_h = ";".join(sorted(headers))
+          canon_h = "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+          creq = f"POST\n/\n\n{canon_h}\n{signed_h}\n{payload_hash}"
+          scope = f"{date_stamp}/{REGION}/logs/aws4_request"
+          sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(creq.encode()).hexdigest()}"
+          sig = hmac.new(sign_key(sk, date_stamp, REGION, "logs"), sts.encode(), hashlib.sha256).hexdigest()
+          headers["Authorization"] = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_h}, Signature={sig}"
+          req = urllib.request.Request(f"https://{host}/", data=body, headers=headers, method="POST")
+          with urllib.request.urlopen(req, timeout=15) as r:
+              return json.loads(r.read().decode("utf-8") or "{}")
+
+      def ship_marker(marker):
+          iid, ak, sk, st = get_creds_and_id()
+          stream = f"journal-{iid}"
+          creds = (ak, sk, st)
+          try:
+              cw_call("CreateLogStream", {"logGroupName": LOG_GROUP, "logStreamName": stream}, creds)
+          except urllib.error.HTTPError as e:
+              if b"ResourceAlreadyExistsException" not in e.read():
+                  raise
+          cw_call("PutLogEvents", {
+              "logGroupName": LOG_GROUP,
+              "logStreamName": stream,
+              "logEvents": [{"timestamp": int(time.time() * 1000), "message": marker}],
+          }, creds)
+
+      def save_cursor(cursor):
+          if not cursor:
+              return
+          tmp = CURSOR_FILE + ".tmp"
+          with open(tmp, "w", encoding="utf-8") as f:
+              f.write(cursor)
+          os.replace(tmp, CURSOR_FILE)
+
+      def main():
+          cmd = ["journalctl", "-f", "--no-pager", "-o", "json", "_SYSTEMD_UNIT=shrincs-api.service"]
+          if os.path.exists(CURSOR_FILE):
+              saved = open(CURSOR_FILE, encoding="utf-8").read().strip()
+              if saved:
+                  cmd.extend(["--after-cursor", saved])
+              else:
+                  cmd.extend(["-n", "0"])
+          else:
+              cmd.extend(["-n", "0"])
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1)
+          assert proc.stdout is not None
+          last_saved = 0.0
+          for line in proc.stdout:
+              line = line.strip()
+              if not line:
+                  continue
+              try:
+                  entry = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              cursor = entry.get("__CURSOR", "")
+              msg = entry.get("MESSAGE", "")
+              shipped = False
+              if isinstance(msg, str) and ALERT_RE.match(msg):
+                  marker = "ALERT api-worker-failed" if msg.startswith("ALERT api-worker-failed ") else "ALERT api-shutdown-failed"
+                  for attempt in range(5):
+                      try:
+                          ship_marker(marker)
+                          shipped = True
+                          break
+                      except Exception as exc:
+                          print(f"shrincs-alert-shipper: send attempt {attempt + 1} failed: {exc}", file=sys.stderr, flush=True)
+                          time.sleep(min(30, 2 ** attempt))
+              now_mono = time.monotonic()
+              if shipped or now_mono - last_saved >= 30.0:
+                  save_cursor(cursor)
+                  last_saved = now_mono
+          sys.exit(proc.wait())
+
+      if __name__ == "__main__":
+          main()
+  - path: /etc/systemd/system/shrincs-alert-shipper.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Ship sanitized shrincs-api ALERT markers from journald to CloudWatch Logs
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      DynamicUser=yes
+      SupplementaryGroups=systemd-journal
+      StateDirectory=shrincs-alert-shipper
+      Environment="AWS_REGION=${region}"
+      Environment="LOG_GROUP_NAME=${log_group_name}"
+      Environment="CURSOR_FILE=/var/lib/shrincs-alert-shipper/cursor"
+      ExecStart=/usr/local/sbin/shrincs-alert-shipper
+      Restart=always
+      RestartSec=5
+      MemoryMax=128M
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      PrivateDevices=yes
+      CapabilityBoundingSet=
+      AmbientCapabilities=
+
+      [Install]
+      WantedBy=multi-user.target
 # One step list with a FAILED summary (boot/first-boot.sh): no sshd, wait-egress again, verify the pinned packages
 # (retrying apt), proxy environment for systemd and the SSM agent, then the release install. Every step runs.
 runcmd:
   - [/usr/local/sbin/shrincs-first-boot, ${jsonencode(release_version)}, ${jsonencode(release_sha256)}]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, shrincs-alert-shipper.service]

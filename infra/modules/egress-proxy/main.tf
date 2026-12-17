@@ -213,3 +213,17 @@ resource "aws_instance" "proxy" {
 resource "terraform_data" "boot_dependencies" {
   input = var.boot_dependencies
 }
+
+# Auto-recover on system status-check failure (03 §2.3 G).
+resource "aws_cloudwatch_metric_alarm" "proxy_recover" {
+  alarm_name          = "${var.name_prefix}-egress-proxy-auto-recover"
+  namespace           = "AWS/EC2"
+  metric_name         = "StatusCheckFailed_System"
+  dimensions          = { InstanceId = aws_instance.proxy.id }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 2
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  alarm_actions       = ["arn:aws:automate:${var.region}:ec2:recover"]
+}

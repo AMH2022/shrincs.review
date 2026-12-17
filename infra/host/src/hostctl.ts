@@ -6,15 +6,17 @@
 // `shrincs-api ctl` too (shrincs-admin). Nothing here knows the API's rules or tables.
 // Configuration comes from /etc/shrincs/api.env (see infra/host/README.md).
 import { spawnSync } from "node:child_process";
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
-import { Writable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdCompress } from "node:zlib";
 import * as Effect from "effect/Effect";
-import { getCredentials, getSecretValue, realFetch, s3Put, type AwsCtx, type Fetch } from "./aws.ts";
+import { getCredentials, getSecretValue, proxyFor, realFetch, s3ObjectUrl, s3Put, type AwsCtx, type Fetch, type PutOptions } from "./aws.ts";
 import { REQUIRED_SECRETS, parseSecretArns, renderSecretsEnv } from "./envfile.ts";
+import { sign } from "./sigv4.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -95,12 +97,17 @@ export function retainUntil(now: Date, lockDays: number): Date {
 }
 
 const SAFE_PATH = /^\/[A-Za-z0-9._/-]+$/;
-const SNAPSHOT_TMP_FILE = /^snapshot-.*\.sqlite(?:-(?:journal|wal|shm))?$/;
+const SNAPSHOT_TMP_FILE = /^snapshot-.*\.sqlite(?:-(?:journal|wal|shm)|\.zst)?$/;
 
-function removeSnapshotFiles(tmpPath: string): void {
+function removeUncompressedSnapshotFiles(tmpPath: string): void {
   for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     rmSync(`${tmpPath}${suffix}`, { force: true });
   }
+}
+
+function removeSnapshotFiles(tmpPath: string): void {
+  removeUncompressedSnapshotFiles(tmpPath);
+  rmSync(`${tmpPath}.zst`, { force: true });
 }
 
 /** Sweep leftover snapshot scratch files from prior OOM-killed or failed runs. */
@@ -116,26 +123,41 @@ export function cleanSnapshotTmp(tmpDir: string): number {
   return removed;
 }
 
-async function compressFileZstd(path: string): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  await pipeline(
-    createReadStream(path),
-    createZstdCompress(),
-    new Writable({
-      write(chunk: Buffer, _encoding, callback) {
-        chunks.push(chunk);
-        callback();
-      },
-    }),
-  );
-  return Buffer.concat(chunks);
+export interface CompressedSnapshot {
+  zstPath: string;
+  bytes: number;
+  md5Base64: string;
+  sha256Hex: string;
 }
 
-/** `VACUUM INTO` an atomic copy, check it, stream-compress with zstd, and always remove scratch files. */
-export async function makeSnapshot(dbPath: string, tmpPath: string): Promise<Buffer> {
+/** Stream-compress `srcPath` with zstd directly to `dstPath` in O(1) memory while computing MD5 and SHA-256. */
+export async function compressFileZstd(srcPath: string, dstPath: string): Promise<CompressedSnapshot> {
+  const md5 = createHash("md5");
+  const sha256 = createHash("sha256");
+  let bytes = 0;
+  const meter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.length;
+      md5.update(chunk);
+      sha256.update(chunk);
+      callback(null, chunk);
+    },
+  });
+  await pipeline(createReadStream(srcPath), createZstdCompress(), meter, createWriteStream(dstPath, { mode: 0o600 }));
+  return {
+    zstPath: dstPath,
+    bytes,
+    md5Base64: md5.digest("base64"),
+    sha256Hex: sha256.digest("hex"),
+  };
+}
+
+/** `VACUUM INTO` an atomic copy, check it, stream-compress to `<tmpPath>.zst`, and remove the uncompressed copy. */
+export async function makeSnapshotFile(dbPath: string, tmpPath: string): Promise<CompressedSnapshot> {
   if (!SAFE_PATH.test(tmpPath)) throw new Error(`unsafe snapshot path ${tmpPath}`);
   removeSnapshotFiles(tmpPath);
   mkdirSync(dirname(tmpPath), { recursive: true });
+  const zstPath = `${tmpPath}.zst`;
   try {
     const db = new DatabaseSync(dbPath);
     try {
@@ -151,24 +173,98 @@ export async function makeSnapshot(dbPath: string, tmpPath: string): Promise<Buf
     } finally {
       check.close();
     }
-    return await compressFileZstd(tmpPath);
+    return await compressFileZstd(tmpPath, zstPath);
+  } catch (err) {
+    rmSync(zstPath, { force: true });
+    throw err;
   } finally {
-    removeSnapshotFiles(tmpPath);
+    removeUncompressedSnapshotFiles(tmpPath);
   }
 }
 
-export async function snapshot(env: Env, f: Fetch, now = new Date()): Promise<string> {
+/** `VACUUM INTO` an atomic copy, check it, stream-compress with zstd, and always remove scratch files. */
+export async function makeSnapshot(dbPath: string, tmpPath: string): Promise<Buffer> {
+  const compressed = await makeSnapshotFile(dbPath, tmpPath);
+  try {
+    return readFileSync(compressed.zstPath);
+  } finally {
+    rmSync(compressed.zstPath, { force: true });
+  }
+}
+
+/** Stream a compressed snapshot file directly from disk to S3 with SigV4 and Object Lock headers (O(1) RAM). */
+export async function s3PutFile(
+  a: AwsCtx,
+  env: Env,
+  bucket: string,
+  key: string,
+  compressed: CompressedSnapshot,
+  o: PutOptions = {},
+  transport: typeof fetch = fetch,
+): Promise<void> {
+  const url = s3ObjectUrl(bucket, a.region, key);
+  const headers: Record<string, string> = {
+    "content-type": o.contentType ?? "application/octet-stream",
+    "content-length": String(compressed.bytes),
+    "content-md5": compressed.md5Base64,
+  };
+  if (o.cacheControl) headers["cache-control"] = o.cacheControl;
+  if (o.lock) {
+    headers["x-amz-object-lock-mode"] = o.lock.mode;
+    headers["x-amz-object-lock-retain-until-date"] = o.lock.retainUntil.toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  if (o.ifNoneMatch) headers["if-none-match"] = "*";
+  const signed = sign({
+    method: "PUT",
+    url,
+    headers,
+    payloadHash: compressed.sha256Hex,
+    region: a.region,
+    service: "s3",
+    credentials: a.credentials,
+    date: (a.now ?? (() => new Date()))(),
+  });
+  const proxy = proxyFor(url, env);
+  const res = await transport(url, {
+    method: "PUT",
+    headers: signed,
+    body: Readable.toWeb(createReadStream(compressed.zstPath)) as never,
+    duplex: "half",
+    signal: AbortSignal.timeout(300_000),
+    ...(proxy ? { proxy } : {}),
+  } as RequestInit);
+  if (res.status !== 200) throw new Error(`s3 PUT s3://${bucket}/${key}: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
+}
+
+export async function snapshot(
+  env: Env,
+  f: Fetch,
+  now = new Date(),
+  opts: { streamUpload?: boolean; transport?: typeof fetch } = {},
+): Promise<string> {
   const dbPath = req(env, "DB_PATH");
   const bucket = req(env, "BACKUP_BUCKET");
   const lockDays = Number(env.SNAPSHOT_LOCK_DAYS ?? 30);
   if (!Number.isInteger(lockDays) || lockDays < 1) throw new Error("SNAPSHOT_LOCK_DAYS must be a positive integer");
   const tmpDir = join(dirname(dbPath), "tmp");
   cleanSnapshotTmp(tmpDir);
-  const body = await makeSnapshot(dbPath, join(tmpDir, `snapshot-${now.getTime()}.sqlite`));
+  const compressed = await makeSnapshotFile(dbPath, join(tmpDir, `snapshot-${now.getTime()}.sqlite`));
   const key = snapshotKey(now);
-  await s3Put(await aws(env, f), bucket, key, body, {
-    contentType: "application/zstd", lock: { mode: "GOVERNANCE", retainUntil: retainUntil(now, lockDays) }, ifNoneMatch: true,
-  });
+  const putOpts: PutOptions = {
+    contentType: "application/zstd",
+    lock: { mode: "GOVERNANCE", retainUntil: retainUntil(now, lockDays) },
+    ifNoneMatch: true,
+  };
+  try {
+    const a = await aws(env, f);
+    if (opts.streamUpload) {
+      await s3PutFile(a, env, bucket, key, compressed, putOpts, opts.transport);
+    } else {
+      await s3Put(a, bucket, key, readFileSync(compressed.zstPath), putOpts);
+    }
+  } finally {
+    rmSync(compressed.zstPath, { force: true });
+  }
   return `s3://${bucket}/${key}`;
 }
 
@@ -248,7 +344,7 @@ export async function main(argv: string[], env: Env = process.env): Promise<void
       return;
     }
     case "snapshot":
-      console.log(`snapshot uploaded to ${await snapshot(env, f)}`);
+      console.log(`snapshot uploaded to ${await snapshot(env, f, new Date(), { streamUpload: true })}`);
       return;
     case "export": {
       const r = await exportAndUpload(env, f);

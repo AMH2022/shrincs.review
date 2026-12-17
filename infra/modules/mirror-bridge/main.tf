@@ -206,15 +206,16 @@ resource "aws_sqs_queue" "sync" {
 
 # ---- Lambda 1: Multi-repo KMS Token Broker (`broker-mirror`) ----
 resource "aws_lambda_function" "broker_mirror" {
-  function_name    = "${var.name_prefix}-broker-mirror"
-  role             = aws_iam_role.broker_mirror.arn
-  runtime          = "nodejs22.x"
-  architectures    = ["arm64"]
-  handler          = "index.handler"
-  filename         = "${var.lambda_dist_dir}/broker.zip"
-  source_code_hash = fileexists("${var.lambda_dist_dir}/broker.zip") ? filebase64sha256("${var.lambda_dist_dir}/broker.zip") : null
-  memory_size      = 256
-  timeout          = 30
+  function_name                  = "${var.name_prefix}-broker-mirror"
+  role                           = aws_iam_role.broker_mirror.arn
+  runtime                        = "nodejs22.x"
+  architectures                  = ["arm64"]
+  handler                        = "index.handler"
+  filename                       = "${var.lambda_dist_dir}/broker.zip"
+  source_code_hash               = fileexists("${var.lambda_dist_dir}/broker.zip") ? filebase64sha256("${var.lambda_dist_dir}/broker.zip") : null
+  memory_size                    = 256
+  timeout                        = 30
+  reserved_concurrent_executions = var.broker_reserved_concurrency
   environment {
     variables = {
       BROKER_APP             = "mirror"
@@ -252,15 +253,16 @@ resource "aws_iam_role_policy" "mirror_webhook_access" {
 }
 
 resource "aws_lambda_function" "mirror_webhook" {
-  function_name    = "${local.prefix}-webhook"
-  role             = aws_iam_role.mirror_webhook.arn
-  runtime          = "nodejs22.x"
-  architectures    = ["arm64"]
-  handler          = "index.handler"
-  filename         = "${var.lambda_dist_dir}/mirror-webhook.zip"
-  source_code_hash = fileexists("${var.lambda_dist_dir}/mirror-webhook.zip") ? filebase64sha256("${var.lambda_dist_dir}/mirror-webhook.zip") : null
-  memory_size      = 256
-  timeout          = 30
+  function_name                  = "${local.prefix}-webhook"
+  role                           = aws_iam_role.mirror_webhook.arn
+  runtime                        = "nodejs22.x"
+  architectures                  = ["arm64"]
+  handler                        = "index.handler"
+  filename                       = "${var.lambda_dist_dir}/mirror-webhook.zip"
+  source_code_hash               = fileexists("${var.lambda_dist_dir}/mirror-webhook.zip") ? filebase64sha256("${var.lambda_dist_dir}/mirror-webhook.zip") : null
+  memory_size                    = 256
+  timeout                        = 30
+  reserved_concurrent_executions = var.webhook_reserved_concurrency
   environment {
     variables = {
       WEBHOOK_SECRET_ARN = aws_secretsmanager_secret.mirror_webhook.arn
@@ -305,15 +307,16 @@ resource "aws_iam_role_policy" "mirror_translator_access" {
 }
 
 resource "aws_lambda_function" "mirror_translator" {
-  function_name    = "${local.prefix}-feedback-translator"
-  role             = aws_iam_role.mirror_translator.arn
-  runtime          = "nodejs22.x"
-  architectures    = ["arm64"]
-  handler          = "index.handler"
-  filename         = "${var.lambda_dist_dir}/mirror-feedback-translator.zip"
-  source_code_hash = fileexists("${var.lambda_dist_dir}/mirror-feedback-translator.zip") ? filebase64sha256("${var.lambda_dist_dir}/mirror-feedback-translator.zip") : null
-  memory_size      = 256
-  timeout          = 60
+  function_name                  = "${local.prefix}-feedback-translator"
+  role                           = aws_iam_role.mirror_translator.arn
+  runtime                        = "nodejs22.x"
+  architectures                  = ["arm64"]
+  handler                        = "index.handler"
+  filename                       = "${var.lambda_dist_dir}/mirror-feedback-translator.zip"
+  source_code_hash               = fileexists("${var.lambda_dist_dir}/mirror-feedback-translator.zip") ? filebase64sha256("${var.lambda_dist_dir}/mirror-feedback-translator.zip") : null
+  memory_size                    = 256
+  timeout                        = 60
+  reserved_concurrent_executions = var.translator_reserved_concurrency
   environment {
     variables = {
       TASK_API_BASE            = var.task_api_base
@@ -366,15 +369,16 @@ resource "aws_iam_role_policy" "mirror_sync_access" {
 }
 
 resource "aws_lambda_function" "mirror_sync" {
-  function_name    = "${local.prefix}-sync"
-  role             = aws_iam_role.mirror_sync.arn
-  runtime          = "nodejs22.x"
-  architectures    = ["arm64"]
-  handler          = "index.handler"
-  filename         = "${var.lambda_dist_dir}/mirror-sync.zip"
-  source_code_hash = fileexists("${var.lambda_dist_dir}/mirror-sync.zip") ? filebase64sha256("${var.lambda_dist_dir}/mirror-sync.zip") : null
-  memory_size      = 4096
-  timeout          = 900
+  function_name                  = "${local.prefix}-sync"
+  role                           = aws_iam_role.mirror_sync.arn
+  runtime                        = "nodejs22.x"
+  architectures                  = ["arm64"]
+  handler                        = "index.handler"
+  filename                       = "${var.lambda_dist_dir}/mirror-sync.zip"
+  source_code_hash               = fileexists("${var.lambda_dist_dir}/mirror-sync.zip") ? filebase64sha256("${var.lambda_dist_dir}/mirror-sync.zip") : null
+  memory_size                    = 4096
+  timeout                        = 900
+  reserved_concurrent_executions = var.sync_reserved_concurrency
   ephemeral_storage {
     size = 2048
   }
@@ -441,4 +445,23 @@ resource "aws_cloudwatch_event_rule" "mirror_reconciler" {
   schedule_expression = var.reconcile_schedule
   state               = var.enabled ? "ENABLED" : "DISABLED"
   tags                = var.tags
+}
+
+resource "aws_cloudwatch_event_target" "mirror_reconciler" {
+  rule = aws_cloudwatch_event_rule.mirror_reconciler.name
+  arn  = aws_lambda_function.mirror_sync.arn
+  input = jsonencode({
+    source          = "eventbridge.15m"
+    action          = "reconcile"
+    maxNewPerRun    = 0
+    maxNewPerMirror = 0
+  })
+}
+
+resource "aws_lambda_permission" "mirror_reconciler" {
+  statement_id  = "AllowEventBridgeMirrorReconciler"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.mirror_sync.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.mirror_reconciler.arn
 }

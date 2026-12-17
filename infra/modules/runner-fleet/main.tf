@@ -30,7 +30,7 @@ locals {
   }
   fn_settings = {
     dispatcher         = { memory = 512, timeout = 300, reserved = 1 }
-    "result-collector" = { memory = 512, timeout = 120, reserved = 5 }
+    "result-collector" = { memory = 1536, timeout = 120, reserved = 5 }
     reaper             = { memory = 256, timeout = 120, reserved = 1 }
   }
   # Exactly the REQUIRED_ENV of infra/lambdas/<name>/main.ts (AWS_REGION is set by Lambda), on top of
@@ -371,6 +371,12 @@ resource "aws_sqs_queue" "jobs_dlq" {
   sqs_managed_sse_enabled   = true
 }
 
+resource "aws_sqs_queue" "collector_dlq" {
+  name                      = "${var.name_prefix}-result-collector-dlq"
+  message_retention_seconds = 1209600
+  sqs_managed_sse_enabled   = true
+}
+
 resource "aws_sqs_queue" "jobs" {
   name                       = "${var.name_prefix}-jobs"
   visibility_timeout_seconds = 1800 # 6x dispatcher timeout
@@ -389,6 +395,37 @@ resource "aws_dynamodb_table" "jobs" {
   attribute {
     name = "job_id"
     type = "S"
+  }
+  attribute {
+    name = "active_state"
+    type = "S"
+  }
+  attribute {
+    name = "day"
+    type = "S"
+  }
+  attribute {
+    name = "pr"
+    type = "N"
+  }
+  # Sparse GSIs: avoid full table scans (and silent 10k-item truncation) as historical rows accumulate before TTL.
+  global_secondary_index {
+    name            = "by-active-state"
+    hash_key        = "active_state"
+    range_key       = "job_id"
+    projection_type = "ALL"
+  }
+  global_secondary_index {
+    name            = "by-day"
+    hash_key        = "day"
+    range_key       = "job_id"
+    projection_type = "ALL"
+  }
+  global_secondary_index {
+    name            = "by-pr"
+    hash_key        = "pr"
+    range_key       = "job_id"
+    projection_type = "ALL"
   }
   ttl {
     attribute_name = "expires_at"
@@ -533,7 +570,7 @@ resource "aws_iam_role_policy" "dispatcher" {
         Sid      = "JobsTable"
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:Scan"]
-        Resource = aws_dynamodb_table.jobs.arn
+        Resource = [aws_dynamodb_table.jobs.arn, "${aws_dynamodb_table.jobs.arn}/index/*"]
       },
       {
         Sid      = "Queue"
@@ -584,7 +621,8 @@ resource "aws_iam_role_policy" "collector" {
     Statement = [
       { Sid = "ReadResults", Effect = "Allow", Action = "s3:GetObject", Resource = "${aws_s3_bucket.results.arn}/results/*" },
       { Sid = "WritePublicLogs", Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::${var.artifacts_bucket_name}/logs/*" },
-      { Sid = "SingleCollectionGuard", Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:Scan"], Resource = aws_dynamodb_table.jobs.arn },
+      { Sid = "SingleCollectionGuard", Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:Scan"], Resource = [aws_dynamodb_table.jobs.arn, "${aws_dynamodb_table.jobs.arn}/index/*"] },
+      { Sid = "FailureDlq", Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.collector_dlq.arn },
       { Sid = "BrokerCollectorOnly", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = local.broker_arns.collector },
       { Sid = "InternalHmacKey", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = var.internal_hmac_secret_arn }
     ]
@@ -605,7 +643,7 @@ resource "aws_iam_role_policy" "reaper" {
         Resource  = "arn:aws:ec2:${var.region}:${local.account_id}:instance/*"
         Condition = { StringEquals = { "ec2:ResourceTag/shrincs:role" = ["job", "checker"] } }
       },
-      { Sid = "JobsTable", Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:Scan"], Resource = aws_dynamodb_table.jobs.arn },
+      { Sid = "JobsTable", Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:Scan"], Resource = [aws_dynamodb_table.jobs.arn, "${aws_dynamodb_table.jobs.arn}/index/*"] },
       { Sid = "RequeueSpotOnce", Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.jobs.arn },
       # Owner decision: the reaper asks result-collector (the only caller of broker-collector) to mark
       # timed_out/failure; it never calls a broker itself (one caller per broker, 03 §2.3 D step 3).
@@ -662,6 +700,16 @@ resource "aws_lambda_event_source_mapping" "dispatcher" {
   event_source_arn = aws_sqs_queue.jobs.arn
   function_name    = aws_lambda_function.fn["dispatcher"].arn
   batch_size       = 1
+}
+
+resource "aws_lambda_function_event_invoke_config" "collector" {
+  function_name = aws_lambda_function.fn["result-collector"].function_name
+  destination_config {
+    on_failure {
+      destination = aws_sqs_queue.collector_dlq.arn
+    }
+  }
+  depends_on = [aws_iam_role_policy.collector]
 }
 
 resource "aws_lambda_permission" "collector_s3" {

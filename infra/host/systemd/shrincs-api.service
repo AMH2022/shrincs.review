@@ -51,8 +51,8 @@ Restart=always
 RestartSec=5
 # fetch-secrets retries with backoff for up to ~2 minutes on first boot.
 TimeoutStartSec=300
-# 12G of the host's 16 GiB (2026-12-13: at 2G, then 3G, the kernel killed the process every few minutes under load).
-MemoryMax=12G
+# 24G of the host's 32 GiB m8g.2xlarge (leaves 8 GiB headroom for OS page cache, Litestream, and 4G timers).
+MemoryMax=24G
 TasksMax=512
 LimitNOFILE=65536
 UMask=0077

@@ -36,6 +36,27 @@ write_files:
     permissions: "0644"
     defer: true
     content: ${jsonencode(squid_conf)}
+  # Bound Squid access/cache logs on the 8 GiB root volume so traffic bursts cannot exhaust disk space.
+  - path: /etc/logrotate.d/squid
+    owner: root:root
+    permissions: "0644"
+    defer: true
+    content: |
+      /var/log/squid/*.log {
+          su proxy proxy
+          daily
+          maxsize 100M
+          rotate 7
+          compress
+          delaycompress
+          missingok
+          notifempty
+          create 0640 proxy proxy
+          sharedscripts
+          postrotate
+              systemctl is-active --quiet squid && /usr/sbin/squid -k rotate || true
+          endscript
+      }
   - path: /usr/local/sbin/shrincs-check-no-ssh
     owner: root:root
     permissions: "0755"
