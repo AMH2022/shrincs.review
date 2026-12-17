@@ -185,13 +185,13 @@ resource "aws_s3_bucket_policy" "results" {
         Condition = { Bool = { "aws:SecureTransport" = "false" } }
       },
       {
-        # S3 conditional-write enforcement: a put without If-None-Match is denied (s3:if-none-match key).
+        # S3 conditional-write enforcement: any put without exact `If-None-Match: *` is denied.
         Sid       = "ResultPutMustBeConditional"
         Effect    = "Deny"
         Principal = "*"
         Action    = "s3:PutObject"
         Resource  = "${aws_s3_bucket.results.arn}/results/*"
-        Condition = { Null = { "s3:if-none-match" = "true" } }
+        Condition = { StringNotEquals = { "s3:if-none-match" = "*" } }
       },
       {
         Sid       = "ResultPutOnlyViaRunnerEndpoint"
@@ -845,6 +845,11 @@ data "aws_iam_policy_document" "budgets_assume" {
     principals {
       type        = "Service"
       identifiers = ["budgets.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
     }
   }
 }

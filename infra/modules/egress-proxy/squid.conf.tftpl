@@ -16,7 +16,9 @@ acl SSL_ports port 443
 acl HTTP_ports port 80
 acl CONNECT method CONNECT
 acl read_methods method GET HEAD
+acl private_dst dst 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16
 
+http_access deny private_dst
 http_access deny CONNECT !SSL_ports
 %{ for name, src in sources ~}
 %{ if length(src.connect_domains) > 0 ~}

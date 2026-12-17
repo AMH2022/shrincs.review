@@ -250,6 +250,12 @@ variable "alert_email" {
   default     = "ops+alerts@shrincs.review"
 }
 
+variable "secondary_alert_email" {
+  description = "Optional out-of-band external alert address (outside @shrincs.review / same-account SES) so alerts still arrive if SES or mail-forwarder fails (SEC-24)."
+  type        = string
+  default     = null
+}
+
 variable "caa_iodef_email" {
   description = "CAA iodef address. null = alert_email."
   type        = string
@@ -422,9 +428,22 @@ variable "min_site_sha" {
 variable "enable_waf" {
   # Off until the owner turns it on: the WebACL blocks an IP above 2,000 /api/ or 300 /auth/ requests in five
   # minutes and applies AWS's IP reputation list, and many contributor agents share one address.
-  description = "Attach the CloudFront WAFv2 WebACL (managed rules + /api and /auth rate limits) to the site distribution."
+  description = "Attach the CloudFront WAFv2 WebACL (managed rules + /api, /auth, and catch-all rate limits) to the site distribution."
   type        = bool
   default     = false
+}
+
+variable "enable_artifacts_waf" {
+  description = "Attach the per-IP rate-limiting CloudFront WAFv2 WebACL to the artifacts distribution (T-30 / SEC-21)."
+  type        = bool
+  default     = true
+}
+
+variable "github_main_bypass_app_id" {
+  description = "Optional explicit numeric GitHub App ID for the Ruleset M bypass actor (defaults to the live merge-train App when enable_merge_train && merge_train_mode == \"live\", SEC-23)."
+  type        = number
+  default     = null
+  nullable    = true
 }
 
 # ---- Clean organizational mirror bridge (shrincsnet/review-*) ----

@@ -56,6 +56,16 @@ resource "github_repository_ruleset" "main" {
     bypass_mode = "always"
   }
 
+  # Optional live merge-train bypass actor (shrincs-review-queue or shrincs-review-train App, ADR 5098 / SEC-23).
+  dynamic "bypass_actors" {
+    for_each = var.merge_train_bypass_app_id == null ? [] : [var.merge_train_bypass_app_id]
+    content {
+      actor_id    = bypass_actors.value
+      actor_type  = "Integration"
+      bypass_mode = "always"
+    }
+  }
+
   conditions {
     ref_name {
       include = ["~DEFAULT_BRANCH"]
@@ -72,7 +82,7 @@ resource "github_repository_ruleset" "main" {
       required_approving_review_count   = 0          # approvals are counted by shrincs-gate; CODEOWNERS paths still need maintainers
       require_code_owner_review         = true
       dismiss_stale_reviews_on_push     = true
-      require_last_push_approval        = false
+      require_last_push_approval        = true
       required_review_thread_resolution = false
     }
 
@@ -215,6 +225,34 @@ resource "github_repository_ruleset" "site_current_tag" {
 
   # Maintainers only. site-publish never moves this tag: it replaces the release assets, and site-current.json
   # names the commit (ADR 5091). The release and its tag are created once, before this ruleset or by a maintainer.
+  bypass_actors {
+    actor_id    = data.github_team.maintainers.id
+    actor_type  = "Team"
+    bypass_mode = "always"
+  }
+
+  rules {
+    creation         = true
+    update           = true
+    deletion         = true
+    non_fast_forward = true
+  }
+}
+
+# Catch-all tag protection so compromised contents:write Apps cannot create arbitrary v*/release-* tags (SEC-23).
+resource "github_repository_ruleset" "all_tags" {
+  name        = "T2-protected-tags-all"
+  repository  = local.repo_name
+  target      = "tag"
+  enforcement = "active"
+
+  conditions {
+    ref_name {
+      include = ["refs/tags/*"]
+      exclude = []
+    }
+  }
+
   bypass_actors {
     actor_id    = data.github_team.maintainers.id
     actor_type  = "Team"

@@ -200,7 +200,41 @@ resource "aws_cloudtrail" "management" {
   is_multi_region_trail         = true
   include_global_service_events = true
   enable_log_file_validation    = true
-  depends_on                    = [aws_s3_bucket_policy.trail]
+
+  # Optional S3 object-level data events for the backups bucket (SEC-24). When enabled, an explicit
+  # management selector must accompany the data selector because advanced_event_selector replaces the
+  # implicit default management-event selector.
+  dynamic "advanced_event_selector" {
+    for_each = var.backups_bucket_arn == null || var.backups_bucket_arn == "" ? [] : [1]
+    content {
+      name = "Management events"
+      field_selector {
+        field  = "eventCategory"
+        equals = ["Management"]
+      }
+    }
+  }
+
+  dynamic "advanced_event_selector" {
+    for_each = var.backups_bucket_arn == null || var.backups_bucket_arn == "" ? [] : [var.backups_bucket_arn]
+    content {
+      name = "Backups bucket S3 data events"
+      field_selector {
+        field  = "eventCategory"
+        equals = ["Data"]
+      }
+      field_selector {
+        field  = "resources.type"
+        equals = ["AWS::S3::Object"]
+      }
+      field_selector {
+        field       = "resources.ARN"
+        starts_with = ["${advanced_event_selector.value}/"]
+      }
+    }
+  }
+
+  depends_on = [aws_s3_bucket_policy.trail]
 }
 
 # ---------------------------------------------------------------- monthly budget alerts (03 §2.3 H)

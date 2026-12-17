@@ -115,12 +115,14 @@ mv -f "$LS_CONF.tmp" "$LS_CONF"
 if [ ! -e "${CFG[DB_PATH]}" ] && [ "${SHRINCS_SKIP_RESTORE:-0}" != 1 ]; then
   log "no database at ${CFG[DB_PATH]}; restoring from s3://${CFG[BACKUP_BUCKET]}/backups/web-wal if a replica exists"
   # S3 direct via the gateway endpoint: no proxy variables, regional endpoint, NO_PROXY from api.env.
-  env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
+  # Run unprivileged under $SVC_USER so restore never executes as root (SEC-26).
+  runuser -u "$SVC_USER" -g "$SVC_USER" -- env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
     AWS_REGION="${CFG[AWS_REGION]}" AWS_S3_US_EAST_1_REGIONAL_ENDPOINT=regional NO_PROXY="${CFG[NO_PROXY]}" no_proxy="${CFG[NO_PROXY]}" \
     "$DEST/bin/litestream" restore -config "$LS_CONF" -if-db-not-exists -if-replica-exists "${CFG[DB_PATH]}" \
     || die "litestream restore failed; refusing to start with an empty database (set SHRINCS_SKIP_RESTORE=1 only for a deliberate fresh start)"
   if [ -e "${CFG[DB_PATH]}" ]; then
     chown "$SVC_USER":"$SVC_USER" "${CFG[DB_PATH]}"
+    chmod 0600 "${CFG[DB_PATH]}"
     log "restored ${CFG[DB_PATH]} from the replica"
   else
     log "no replica found: first deployment, the API creates a new database"
@@ -199,7 +201,7 @@ fi
 if [ "${SHRINCS_NO_BACK:-0}" != 1 ] && [ -n "$PREV" ] && [ "$PREV" != "releases/$VERSION" ] && [ -d "$PREFIX/$PREV" ]; then ln -sfn "$PREV" "$PREFIX/previous"; fi
 
 # ---- keep the current release, the one before it and the three newest others --------------------------------------------
-mapfile -t OLD < <(ls -1t "$PREFIX/releases" | grep -vx "$VERSION" | grep -vx "$(basename "$(readlink "$PREFIX/previous" 2>/dev/null || echo none)")" | grep -v '\.tmp$' | tail -n +4 || true)
+mapfile -t OLD < <(ls -1t "$PREFIX/releases" | grep -Fvx "$VERSION" | grep -Fvx "$(basename "$(readlink "$PREFIX/previous" 2>/dev/null || echo none)")" | grep -v '\.tmp$' | tail -n +4 || true)
 for r in "${OLD[@]}"; do
   [ -n "$r" ] && rm -rf "${PREFIX:?}/releases/$r"
 done

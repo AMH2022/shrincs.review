@@ -181,9 +181,15 @@ variable "token_cache_seconds" {
 }
 
 variable "broker_reserved_concurrency" {
-  description = "-1 = unreserved."
+  description = "Reserved concurrent executions per token broker Lambda (SEC-19; -1 = unreserved)."
   type        = number
-  default     = -1
+  default     = 10
+}
+
+variable "hygiene_reserved_concurrency" {
+  description = "Reserved concurrent executions for the 8 GiB hygiene gate Lambda (SEC-19; bounds concurrency and compute cost under webhook/train bursts)."
+  type        = number
+  default     = 40
 }
 
 variable "jobs_queue_arn" {

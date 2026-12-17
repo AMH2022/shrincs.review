@@ -150,12 +150,33 @@ resource "aws_cloudwatch_log_group" "orchestrator" {
   retention_in_days = var.lambda_log_retention_days
 }
 
-resource "aws_iam_role_policy_attachment" "vpc_access" {
-  role       = aws_iam_role.orchestrator.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
-}
-
 data "aws_iam_policy_document" "orchestrator" {
+  # Minimal VPC ENI lifecycle permissions replacing managed AWSLambdaVPCAccessExecutionRole
+  # (which also granted wildcard logs:* and unscoped ec2:DeleteNetworkInterface on "*", SEC-20).
+  statement {
+    sid       = "VpcDescribeNetworkInterfaces"
+    actions   = ["ec2:DescribeNetworkInterfaces"]
+    resources = ["*"]
+  }
+  statement {
+    sid     = "VpcCreateNetworkInterface"
+    actions = ["ec2:CreateNetworkInterface"]
+    resources = [
+      "arn:aws:ec2:${var.region}:${local.account_id}:network-interface/*",
+      "arn:aws:ec2:${var.region}:${local.account_id}:subnet/${var.subnet_id}",
+      "arn:aws:ec2:${var.region}:${local.account_id}:security-group/${aws_security_group.orchestrator.id}",
+    ]
+  }
+  statement {
+    sid       = "VpcDeleteNetworkInterface"
+    actions   = ["ec2:DeleteNetworkInterface"]
+    resources = ["arn:aws:ec2:${var.region}:${local.account_id}:network-interface/*"]
+    condition {
+      test     = "ArnEquals"
+      variable = "ec2:Subnet"
+      values   = ["arn:aws:ec2:${var.region}:${local.account_id}:subnet/${var.subnet_id}"]
+    }
+  }
   statement {
     sid       = "BrokerOrchestratorOnly"
     actions   = ["lambda:InvokeFunction"]
@@ -281,7 +302,7 @@ resource "aws_lambda_function" "orchestrator" {
     )
   }
 
-  depends_on = [aws_cloudwatch_log_group.orchestrator, aws_iam_role_policy_attachment.vpc_access, aws_iam_role_policy.orchestrator]
+  depends_on = [aws_cloudwatch_log_group.orchestrator, aws_iam_role_policy.orchestrator]
   tags       = { "shrincs:role" = "orchestrator" }
 }
 
@@ -305,6 +326,11 @@ data "aws_iam_policy_document" "scheduler_assume" {
     principals {
       type        = "Service"
       identifiers = ["scheduler.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
     }
   }
 }

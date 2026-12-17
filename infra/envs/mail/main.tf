@@ -193,6 +193,11 @@ data "aws_iam_policy_document" "forwarder" {
       values   = [var.forward_from]
     }
     condition {
+      test     = "Null"
+      variable = "ses:Recipients"
+      values   = ["false"]
+    }
+    condition {
       test     = "ForAllValues:StringEquals"
       variable = "ses:Recipients"
       values   = [var.forward_to]

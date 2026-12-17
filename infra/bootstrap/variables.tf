@@ -48,3 +48,9 @@ variable "alert_email" {
   type        = string
   default     = "ops+alerts@shrincs.review"
 }
+
+variable "backups_bucket_arn" {
+  description = "Optional ARN of the web-host backups S3 bucket to include in CloudTrail S3 data events (null/empty = management events only)."
+  type        = string
+  default     = null
+}

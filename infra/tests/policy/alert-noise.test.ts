@@ -20,7 +20,7 @@ describe("per-invocation error and throttle alarms need a sustained failure", ()
     expect(code(obs)).toMatch(/sustained_datapoints\s*=\s*6\b/);
   });
 
-  for (const name of ["lambda_errors", "lambda_throttles", "webhook_throttles"]) {
+  for (const name of ["lambda_errors", "lambda_throttles"]) {
     it(`${name} uses it`, () => {
       const b = alarm(obs, name);
       expect(b).toMatch(/period\s*=\s*300\b/);
@@ -29,6 +29,14 @@ describe("per-invocation error and throttle alarms need a sustained failure", ()
       expect(b).toMatch(/threshold\s*=\s*1\b/);
     });
   }
+
+  it("webhook_throttles uses a tighter 2-of-3 window because GitHub does not auto-redeliver dropped webhooks (SEC-24)", () => {
+    const b = alarm(obs, "webhook_throttles");
+    expect(b).toMatch(/period\s*=\s*300\b/);
+    expect(b).toMatch(/evaluation_periods\s*=\s*3\b/);
+    expect(b).toMatch(/datapoints_to_alarm\s*=\s*2\b/);
+    expect(b).toMatch(/threshold\s*=\s*1\b/);
+  });
 
   it("auto-review-failed and auto-reviewer errors use the same window; budget exhaustion still alarms at once", () => {
     const ar = "modules/auto-reviewer/main.tf";
@@ -46,7 +54,7 @@ describe("per-invocation error and throttle alarms need a sustained failure", ()
 
 describe("alarms that stay immediate: security, data loss and cost", () => {
   const obs = "modules/observability/main.tf";
-  for (const name of ["webhook_bad_signature", "sqs_age", "api_alert", "site_deployer_rejected", "logs_ingested", "site_bytes_out"]) {
+  for (const name of ["webhook_bad_signature", "sqs_age", "sqs_dlq", "api_alert", "site_deployer_rejected", "logs_ingested", "site_bytes_out"]) {
     it(`${name} alarms on its first breaching period`, () => {
       expect(alarm(obs, name)).toMatch(/evaluation_periods\s*=\s*1\b/);
       expect(alarm(obs, name)).not.toMatch(/datapoints_to_alarm/);

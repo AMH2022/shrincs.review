@@ -87,13 +87,116 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(dist?.body).toMatch(/web_acl_id\s*=\s*var\.enable_waf \? aws_wafv2_web_acl\.site\[0\]\.arn : null/);
   });
 
-  it("observability routes GuardDuty, Access Analyzer, protocol-signing SSM reads and root/storage changes to alerts", () => {
+  it("observability routes GuardDuty, Access Analyzer, protocol-signing SSM reads, root/storage and compute/edge changes to alerts", () => {
     const obs = tf.find((t) => t.path === "modules/observability/main.tf")?.code ?? "";
-    for (const r of ["guardduty_findings", "access_analyzer_findings", "protocol_signing_access", "root_and_storage_changes"]) {
+    for (const r of ["guardduty_findings", "access_analyzer_findings", "protocol_signing_access", "root_and_storage_changes", "compute_edge_changes"]) {
       expect(resources(obs, "aws_cloudwatch_event_rule").some((b) => b.name === r), r).toBe(true);
       expect(resources(obs, "aws_cloudwatch_event_target").some((b) => b.name === r), r).toBe(true);
     }
     expect(obs).toMatch(/\/shrincs\/protocol-signing\//);
+    const proto = resources(obs, "aws_cloudwatch_event_rule").find((b) => b.name === "protocol_signing_access")?.body ?? "";
+    expect(proto).toContain('"GetParameterHistory"');
+    expect(proto).toContain('"DeleteParameters"');
+    expect(proto).toMatch(/\bnames\s*=\s*\[\{\s*prefix\s*=\s*"\/shrincs\/protocol-signing\/"\s*\}\]/);
+    expect(proto).toMatch(/\bpath\s*=\s*\["\/",\s*"\/shrincs",\s*"\/shrincs\/"\]/);
+  });
+
+  it("artifacts CloudFront distribution wires a per-IP rate-limiting WAFv2 WebACL and site WAF caps /* (SEC-21)", () => {
+    const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+    const siteWaf = resources(web, "aws_wafv2_web_acl").find((r) => r.name === "site");
+    expect(siteWaf?.body).toMatch(/name\s*=\s*"rate-limit-default"/);
+    const artWaf = resources(web, "aws_wafv2_web_acl").find((r) => r.name === "artifacts");
+    expect(artWaf).toBeDefined();
+    expect(artWaf?.body).toMatch(/scope\s*=\s*"CLOUDFRONT"/);
+    expect(artWaf?.body).toMatch(/rate_based_statement/);
+    const artDist = resources(web, "aws_cloudfront_distribution").find((r) => r.name === "artifacts");
+    expect(artDist?.body).toMatch(/web_acl_id\s*=\s*var\.enable_artifacts_waf \? aws_wafv2_web_acl\.artifacts\[0\]\.arn : null/);
+  });
+
+  it("CloudFront response headers enforce >=1yr HSTS+includeSubDomains, API no-referrer, Permissions-Policy, and artifacts sandbox+DENY (SEC-22)", () => {
+    const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+    const webVars = tf.find((t) => t.path === "modules/web-host/variables.tf")?.code ?? "";
+    expect(webVars).toMatch(/variable "hsts_max_age_seconds"[\s\S]*?default\s*=\s*31536000\b/);
+    expect(webVars).toMatch(/variable "hsts_include_subdomains"[\s\S]*?default\s*=\s*true\b/);
+    const apiPol = resources(web, "aws_cloudfront_response_headers_policy").find((r) => r.name === "api")?.body ?? "";
+    expect(apiPol).toMatch(/referrer_policy\s*=\s*"no-referrer"/);
+    expect(apiPol).toContain("Permissions-Policy");
+    const artPol = resources(web, "aws_cloudfront_response_headers_policy").find((r) => r.name === "artifacts")?.body ?? "";
+    expect(artPol).toMatch(/content_security_policy\s*=\s*"sandbox; frame-ancestors 'none'"/);
+    expect(artPol).toMatch(/frame_option\s*=\s*"DENY"/);
+    expect(artPol).toMatch(/referrer_policy\s*=\s*"no-referrer"/);
+    expect(artPol).toContain("Permissions-Policy");
+    const siteDist = resources(web, "aws_cloudfront_distribution").find((r) => r.name === "site")?.body ?? "";
+    expect(siteDist).toMatch(/for_each\s*=\s*local\.api_paths[\s\S]*?response_headers_policy_id\s*=\s*aws_cloudfront_response_headers_policy\.api\.id/);
+  });
+
+  it("mirror-bridge isolates single-caller brokers, scopes logs, reserves concurrency, and avoids wildcard managed policies (SEC-17)", () => {
+    const mb = tf.find((t) => t.path === "modules/mirror-bridge/main.tf")?.code ?? "";
+    expect(mb).not.toMatch(/AWSLambdaBasicExecutionRole/);
+    const trBroker = resources(mb, "aws_lambda_function").find((r) => r.name === "broker_mirror_translator")?.body ?? "";
+    const syBroker = resources(mb, "aws_lambda_function").find((r) => r.name === "broker_mirror_sync")?.body ?? "";
+    expect(trBroker).toMatch(/reserved_concurrent_executions\s*=/);
+    expect(trBroker).not.toMatch(/contents\s*=\s*"write"/);
+    expect(syBroker).toMatch(/contents\s*=\s*"write"/);
+    expect(resources(mb, "aws_lambda_permission").map((r) => r.name).sort()).toEqual([
+      "broker_mirror_sync_caller",
+      "broker_mirror_translator_caller",
+      "mirror_webhook_url",
+      "mirror_webhook_url_invoke",
+    ]);
+    for (const fn of resources(mb, "aws_lambda_function")) {
+      expect(fn.body, fn.name).toMatch(/reserved_concurrent_executions\s*=/);
+    }
+    for (const esm of resources(mb, "aws_lambda_event_source_mapping")) {
+      expect(esm.body, esm.name).toMatch(/maximum_concurrency\s*=\s*2\b/);
+    }
+  });
+
+  it("orchestrator replaces AWSLambdaVPCAccessExecutionRole with minimal ENI permissions and scopes scheduler trust (SEC-20)", () => {
+    const orch = tf.find((t) => t.path === "modules/orchestrator/main.tf")?.code ?? "";
+    expect(orch).not.toMatch(/AWSLambdaVPCAccessExecutionRole/);
+    expect(orch).toMatch(/ec2:CreateNetworkInterface/);
+    expect(orch).toMatch(/ec2:DeleteNetworkInterface/);
+    expect(orch).toMatch(/scheduler\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
+  });
+
+  it("hygiene and brokers reserve concurrency by default; GitHub rulesets enforce last-push approval and refs/tags/* (SEC-19, SEC-23)", () => {
+    const gabVars = tf.find((t) => t.path === "modules/github-app-broker/variables.tf")?.code ?? "";
+    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*40\b/);
+    expect(gabVars).toMatch(/variable "broker_reserved_concurrency"[\s\S]*?default\s*=\s*10\b/);
+    const gh = tf.find((t) => t.path === "modules/github/main.tf")?.code ?? "";
+    const mainRuleset = resources(gh, "github_repository_ruleset").find((r) => r.name === "main")?.body ?? "";
+    expect(mainRuleset).toMatch(/require_last_push_approval\s*=\s*true\b/);
+    const allTags = resources(gh, "github_repository_ruleset").find((r) => r.name === "all_tags")?.body ?? "";
+    expect(allTags).toMatch(/include\s*=\s*\["refs\/tags\/\*"\]/);
+  });
+
+  it("runner nftables, squid private_dst, release installers, S3/IAM/SES conditions and systemd units enforce defense-in-depth (SEC-25, SEC-26)", () => {
+    const nft = read(join(INFRA, "images/runner/agent/nftables.conf"));
+    expect(nft).toContain("meta skuid { 1001, 100000-165535 } counter name runner_dropped drop");
+    const squid = read(join(INFRA, "modules/egress-proxy/squid.conf.tftpl"));
+    expect(squid).toContain("acl private_dst dst 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16");
+    expect(squid).toMatch(/http_access deny private_dst[\s\S]*http_access allow CONNECT/);
+    for (const p of ["modules/web-host/install-release.sh.tftpl", "modules/merge-train/install-release.sh.tftpl"]) {
+      const s = read(join(INFRA, p));
+      expect(s, p).toContain("-K -");
+      expect(s, p).not.toContain('--user "$AK:$SK"');
+    }
+    const rf = tf.find((t) => t.path === "modules/runner-fleet/main.tf")?.code ?? "";
+    expect(rf).toMatch(/StringNotEquals\s*=\s*\{\s*"s3:if-none-match"\s*=\s*"\*"\s*\}/);
+    expect(rf).toMatch(/budgets\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
+    const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+    expect(web).toMatch(/dlm\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
+    const mail = tf.find((t) => t.path === "envs/mail/main.tf")?.code ?? "";
+    expect(mail).toMatch(/test\s*=\s*"Null"\s+variable\s*=\s*"ses:Recipients"\s+values\s*=\s*\["false"\]/);
+    for (const unit of ["shrincs-api.service", "litestream.service", "shrincs-export.service", "shrincs-snapshot.service"]) {
+      expect(read(join(INFRA, "host/systemd", unit)), unit).toMatch(/^ProtectProc=invisible$/m);
+    }
+    expect(read(join(INFRA, "host/systemd/shrincs-api.service"))).toMatch(/^ExecStartPost=\/bin\/rm -f \/run\/shrincs\/api-secrets\.env$/m);
+    const install = read(join(INFRA, "host/install.sh"));
+    expect(install).toContain('runuser -u "$SVC_USER"');
+    expect(install).toContain('chmod 0600 "${CFG[DB_PATH]}"');
+    expect(install).toContain('grep -Fvx "$VERSION"');
   });
 });
 

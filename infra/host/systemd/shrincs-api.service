@@ -46,6 +46,9 @@ RuntimeDirectoryMode=0700
 ExecStartPre=/opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js fetch-secrets --out /run/shrincs/api-secrets.env
 # systemd puts the region in; `env` is replaced by the server, so the main process is bin/shrincs-api.
 ExecStart=/usr/bin/env LAMBDA_BASE=https://lambda.${AWS_REGION}.amazonaws.com /opt/shrincs/current/bin/shrincs-api
+# Unlink the tmpfs secrets file immediately after ExecStart inherits the environment so secrets do not
+# linger on tmpfs during runtime (SEC-26). ExecStopPost cleans up if ExecStart fails before ExecStartPost.
+ExecStartPost=/bin/rm -f /run/shrincs/api-secrets.env
 ExecStopPost=/bin/rm -f /run/shrincs/api-secrets.env
 Restart=always
 RestartSec=5

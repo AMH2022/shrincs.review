@@ -156,3 +156,11 @@ output "mirror_bridge_webhook_function_name" {
 output "mirror_bridge_broker_function_name" {
   value = one(module.mirror_bridge[*].broker_function_name)
 }
+
+output "mirror_bridge_broker_translator_function_name" {
+  value = one(module.mirror_bridge[*].broker_translator_function_name)
+}
+
+output "mirror_bridge_broker_sync_function_name" {
+  value = one(module.mirror_bridge[*].broker_sync_function_name)
+}

@@ -7,6 +7,12 @@ variable "alert_email" {
   type        = string
 }
 
+variable "secondary_alert_email" {
+  description = "Optional out-of-band external alert email (outside @shrincs.review / same-account SES) so alerts still arrive if SES or mail-forwarder is disrupted."
+  type        = string
+  default     = null
+}
+
 variable "lambda_function_names" {
   description = "Functions that get an Errors alarm."
   type        = list(string)
@@ -30,6 +36,12 @@ variable "runner_alarms_enabled" {
 variable "sqs_queue_names" {
   description = "Queues that get an age-of-oldest-message alarm."
   type        = list(string)
+}
+
+variable "sqs_dlq_names" {
+  description = "Dead-letter queues that alarm immediately on any visible message."
+  type        = list(string)
+  default     = []
 }
 
 variable "health_check_ids" {

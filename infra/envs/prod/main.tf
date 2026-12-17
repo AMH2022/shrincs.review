@@ -158,6 +158,7 @@ module "web_host" {
   site_workflow_path            = var.site_attestation_workflow
   min_site_sha                  = var.min_site_sha
   enable_waf                    = var.enable_waf
+  enable_artifacts_waf          = var.enable_artifacts_waf
 }
 
 module "github_app_broker" {
@@ -316,25 +317,31 @@ module "dns" {
 }
 
 module "observability" {
-  source      = "../../modules/observability"
-  name_prefix = var.name_prefix
-  alert_email = var.alert_email
+  source                = "../../modules/observability"
+  name_prefix           = var.name_prefix
+  alert_email           = var.alert_email
+  secondary_alert_email = var.secondary_alert_email
   lambda_function_names = concat(
     module.github_app_broker.all_function_names,
     [module.web_host.deployer_function_name],
     flatten(module.runner_fleet[*].all_function_names),
     module.orchestrator[*].function_name,
+    flatten(module.mirror_bridge[*].all_function_names),
   )
   webhook_function_name       = module.github_app_broker.function_names["webhook-ingest"]
   site_deployer_function_name = module.web_host.deployer_function_name
   api_log_group_name          = module.web_host.log_group_name
   orchestrator_function_name  = one(module.orchestrator[*].function_name)
   runner_alarms_enabled       = var.enable_runner_fleet
-  sqs_queue_names             = flatten(module.runner_fleet[*].queue_names)
-  health_check_ids            = module.dns.health_check_ids
-  artifacts_distribution_id   = module.web_host.artifacts_distribution_id
-  site_distribution_id        = module.web_host.distribution_id
-  llm_monthly_cap_usd         = var.llm_monthly_cap_usd
+  sqs_queue_names = concat(
+    flatten(module.runner_fleet[*].queue_names),
+    flatten(module.mirror_bridge[*].queue_names),
+  )
+  sqs_dlq_names             = flatten(module.mirror_bridge[*].dlq_names)
+  health_check_ids          = module.dns.health_check_ids
+  artifacts_distribution_id = module.web_host.artifacts_distribution_id
+  site_distribution_id      = module.web_host.distribution_id
+  llm_monthly_cap_usd       = var.llm_monthly_cap_usd
 }
 
 module "github" {
@@ -343,6 +350,11 @@ module "github" {
   content_repo        = var.content_repo
   bot_app_id          = var.bot_app_id
   orchestrator_app_id = var.orchestrator_app_id
+  merge_train_bypass_app_id = var.github_main_bypass_app_id != null ? var.github_main_bypass_app_id : (
+    var.enable_merge_train && var.merge_train_mode == "live"
+    ? tonumber(var.merge_train_app == "queue" ? var.queue_app_id : var.train_app_id)
+    : null
+  )
 
   # Keep the native check even for targeted ruleset applies. A follow-up must
   # match a reviewed canary SHA-256 to both hygiene.zip and the already-running

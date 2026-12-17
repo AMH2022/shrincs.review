@@ -91,6 +91,36 @@ variable "reconcile_schedule" {
   description = "EventBridge schedule expression for missed webhook delivery replay and label reconciliation."
 }
 
+variable "lambda_log_retention_days" {
+  type        = number
+  default     = 30
+  description = "Retention in days for mirror-bridge Lambda CloudWatch log groups."
+}
+
+variable "webhook_reserved_concurrency" {
+  type        = number
+  default     = 10
+  description = "Reserved concurrent executions for the public mirror-webhook Function URL Lambda."
+}
+
+variable "translator_reserved_concurrency" {
+  type        = number
+  default     = 5
+  description = "Reserved concurrent executions for mirror-feedback-translator."
+}
+
+variable "sync_reserved_concurrency" {
+  type        = number
+  default     = 1
+  description = "Reserved concurrent executions for mirror-sync (serialized single writer)."
+}
+
+variable "broker_reserved_concurrency" {
+  type        = number
+  default     = 5
+  description = "Reserved concurrent executions for each single-caller mirror token broker."
+}
+
 variable "tags" {
   type    = map(string)
   default = {}

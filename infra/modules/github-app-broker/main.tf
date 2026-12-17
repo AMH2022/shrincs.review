@@ -161,7 +161,8 @@ locals {
     # Raised 2026-12-15 to 8192 MB: with the merge train asking for verdicts 10 PRs at a time (ADR 5098) a typical
     # invocation used 1,900 MB and some reached 3,070/3,072 MB and died with Runtime.OutOfMemory; the train then
     # parks those PRs for two minutes, and verdicts took one to two minutes.
-    hygiene       = { memory = 8192, timeout = 300, reserved = -1 }
+    # Reserved concurrency caps 8 GiB fan-out against account-wide exhaustion and cost spikes (SEC-19).
+    hygiene       = { memory = 8192, timeout = 300, reserved = var.hygiene_reserved_concurrency }
     "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
     reconciler    = { memory = 512, timeout = 300, reserved = 1 }
     sweeper       = { memory = 1024, timeout = 600, reserved = 1 }

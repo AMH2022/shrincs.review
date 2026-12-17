@@ -28,7 +28,8 @@ locals {
   ]
   api_paths = ["/api/*", "/auth/*", "/internal/*", "/healthz"]
   # 03 §2.3 A: content security policy for the site. The browser fetches same-origin data only.
-  site_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  site_csp           = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  permissions_policy = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
 
   lambda_arn          = "arn:aws:lambda:${var.region}:${local.account_id}:function"
   deployer_fn         = "${var.name_prefix}-site-deployer"
@@ -467,8 +468,8 @@ resource "aws_cloudfront_response_headers_policy" "site" {
       override = true
     }
     strict_transport_security {
-      access_control_max_age_sec = var.hsts_max_age_seconds # short max-age, no preload until stable (03 §2.3 G)
-      include_subdomains         = false
+      access_control_max_age_sec = var.hsts_max_age_seconds
+      include_subdomains         = var.hsts_include_subdomains
       preload                    = false
       override                   = true
     }
@@ -481,13 +482,22 @@ resource "aws_cloudfront_response_headers_policy" "site" {
       override        = true
     }
   }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
+    }
+  }
 }
 
-resource "aws_cloudfront_response_headers_policy" "artifacts" {
-  name = "${var.name_prefix}-artifacts-headers"
+# Dedicated policy for /api/* and /auth/* behaviors so CloudFront preserves `no-referrer`
+# (instead of downgrading to strict-origin-when-cross-origin, SEC-22).
+resource "aws_cloudfront_response_headers_policy" "api" {
+  name = "${var.name_prefix}-api-headers"
   security_headers_config {
     content_security_policy {
-      content_security_policy = "sandbox"
+      content_security_policy = local.site_csp
       override                = true
     }
     content_type_options {
@@ -495,9 +505,58 @@ resource "aws_cloudfront_response_headers_policy" "artifacts" {
     }
     strict_transport_security {
       access_control_max_age_sec = var.hsts_max_age_seconds
-      include_subdomains         = false
+      include_subdomains         = var.hsts_include_subdomains
       preload                    = false
       override                   = true
+    }
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+  }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
+    }
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "artifacts" {
+  name = "${var.name_prefix}-artifacts-headers"
+  security_headers_config {
+    content_security_policy {
+      content_security_policy = "sandbox; frame-ancestors 'none'"
+      override                = true
+    }
+    content_type_options {
+      override = true
+    }
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+    strict_transport_security {
+      access_control_max_age_sec = var.hsts_max_age_seconds
+      include_subdomains         = var.hsts_include_subdomains
+      preload                    = false
+      override                   = true
+    }
+  }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
     }
   }
 }
@@ -733,6 +792,27 @@ resource "aws_wafv2_web_acl" "site" {
     }
   }
 
+  # Catch-all per-IP rate limit covering default /* paths to cap cache-busting 404 floods
+  # hitting edge-not-found Lambda@Edge (SEC-21).
+  rule {
+    name     = "rate-limit-default"
+    priority = 80
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 3000
+        aggregate_key_type = "IP"
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-default"
+      sampled_requests_enabled   = true
+    }
+  }
+
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.name_prefix}-site-waf"
@@ -740,6 +820,52 @@ resource "aws_wafv2_web_acl" "site" {
   }
 
   tags = { "shrincs:role" = "web" }
+
+  lifecycle {
+    precondition {
+      condition     = var.region == "us-east-1"
+      error_message = "CloudFront WAFv2 WebACLs must be created in us-east-1."
+    }
+  }
+}
+
+# Per-IP rate-limiting WAFv2 WebACL for the untrusted artifacts host (T-30 / SEC-21).
+resource "aws_wafv2_web_acl" "artifacts" {
+  count       = var.enable_artifacts_waf ? 1 : 0
+  name        = "${var.name_prefix}-artifacts-waf"
+  description = "CloudFront WAF for ${var.artifacts_hostname}: per-IP download rate limit (T-30)"
+  scope       = "CLOUDFRONT"
+
+  default_action {
+    allow {}
+  }
+
+  rule {
+    name     = "rate-limit-artifacts"
+    priority = 10
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 1000
+        aggregate_key_type = "IP"
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-artifacts"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  visibility_config {
+    cloudwatch_metrics_enabled = true
+    metric_name                = "${var.name_prefix}-artifacts-waf"
+    sampled_requests_enabled   = true
+  }
+
+  tags = { "shrincs:role" = "artifacts" }
 
   lifecycle {
     precondition {
@@ -865,7 +991,7 @@ resource "aws_cloudfront_distribution" "site" {
       cached_methods             = ["GET", "HEAD"]
       cache_policy_id            = aws_cloudfront_cache_policy.api_public.id
       origin_request_policy_id   = aws_cloudfront_origin_request_policy.api_public.id
-      response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.api.id
       compress                   = true
     }
   }
@@ -880,7 +1006,7 @@ resource "aws_cloudfront_distribution" "site" {
       cached_methods             = ["GET", "HEAD"]
       cache_policy_id            = data.aws_cloudfront_cache_policy.disabled.id
       origin_request_policy_id   = aws_cloudfront_origin_request_policy.api.id
-      response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.api.id
       compress                   = true
     }
   }
@@ -908,6 +1034,7 @@ resource "aws_cloudfront_distribution" "artifacts" {
   aliases         = [var.artifacts_hostname]
   price_class     = var.price_class
   comment         = "${var.name_prefix} artifacts (untrusted, cookie-less)"
+  web_acl_id      = var.enable_artifacts_waf ? aws_wafv2_web_acl.artifacts[0].arn : null
 
   origin {
     origin_id                = "artifacts"
@@ -1300,6 +1427,11 @@ data "aws_iam_policy_document" "dlm_assume" {
     principals {
       type        = "Service"
       identifiers = ["dlm.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
     }
   }
 }

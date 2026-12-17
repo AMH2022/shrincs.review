@@ -164,9 +164,15 @@ variable "price_class" {
 }
 
 variable "hsts_max_age_seconds" {
-  description = "Short HSTS max-age, no preload until stable (03 §2.3 G)."
+  description = "HSTS max-age in seconds (default 1 year, no preload until committed, SEC-22)."
   type        = number
-  default     = 86400
+  default     = 31536000
+}
+
+variable "hsts_include_subdomains" {
+  description = "Include subdomains in CloudFront Strict-Transport-Security headers (SEC-22)."
+  type        = bool
+  default     = true
 }
 
 # ---- retention ----
@@ -282,7 +288,13 @@ variable "min_site_sha" {
 }
 
 variable "enable_waf" {
-  description = "Attach an AWS WAFv2 WebACL (managed rules + /api and /auth rate limits) to the site CloudFront distribution."
+  description = "Attach an AWS WAFv2 WebACL (managed rules + /api, /auth, and catch-all rate limits) to the site CloudFront distribution."
+  type        = bool
+  default     = true
+}
+
+variable "enable_artifacts_waf" {
+  description = "Attach a per-IP rate-limiting AWS WAFv2 WebACL to the artifacts CloudFront distribution (T-30 / SEC-21)."
   type        = bool
   default     = true
 }
