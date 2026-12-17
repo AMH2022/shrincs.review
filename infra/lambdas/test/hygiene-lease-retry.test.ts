@@ -142,10 +142,14 @@ describe("verifyLeasePatiently", () => {
             base: { sha: "b".repeat(40), ref: "main" },
           },
     } as unknown as GitHubClient;
-    const port = makeGithubPort(gh, {} as never, trusted, ev);
+    const port = makeGithubPort(gh, {} as never, trusted, ev, { prBrokerBotUserIds: new Set([999]) });
     const forkPr = await port.getPr(1);
     expect(forkPr).toMatchObject({ sameRepository: false, author_id: 42, author_login: "alice" });
     const orchPr = await port.getPr(2);
     expect(orchPr).toMatchObject({ sameRepository: true, author_id: 888, author_login: "shrincs-review-orchestrator[bot]" });
+
+    // SEC-31: without allowlisting bot 999, getPr fails closed to pr.user rather than trusting the fork owner.
+    const strictPort = makeGithubPort(gh, {} as never, trusted, ev, { prBrokerBotUserIds: new Set() });
+    expect(await strictPort.getPr(1)).toMatchObject({ sameRepository: false, author_id: 999, author_login: "shrincs-review-bot[bot]" });
   });
 });

@@ -435,6 +435,50 @@ describe("result-collector", () => {
     expect(await c.handle(s3Event())).toEqual(["duplicate"]);
     expect(emitted).toHaveLength(1);
   });
+
+  it("SEC-07: never falls back to untrusted VM manifest object_id/content_hash or job.head_sha", async () => {
+    const forgedHash = "f".repeat(64);
+    const realHash = "a".repeat(64);
+
+    // 1. Job row missing object_id: VM manifest naming a victim record must NOT emit execution.attested.
+    const emittedMissingObj: unknown[] = [];
+    const noObj = await setup(
+      job({ check_run_id: 94, content_hash: realHash }),
+      archive([["manifest.json", manifest({ object_id: "FND-000001", content_hash: forgedHash })]]),
+    );
+    noObj.deps.api = { postEvent: async (ev) => void emittedMissingObj.push(ev) };
+    expect(await noObj.c.handle(s3Event())).toEqual([`collected:${noObj.j.job_id}`]);
+    expect(emittedMissingObj).toEqual([]);
+    expect(noObj.jobs.job(noObj.j.job_id)?.attestation).toBeUndefined();
+
+    // 2. Job row has object_id but missing content_hash: must NOT fall back to manifest.content_hash or job.head_sha.
+    const emittedMissingHash: unknown[] = [];
+    const noHash = await setup(
+      job({ check_run_id: 95, object_id: "PRF-000007", job_type: "lean-build" }),
+      archive([["manifest.json", manifest({ job_type: "lean-build", object_id: "PRF-000007", content_hash: forgedHash })]]),
+    );
+    noHash.deps.api = { postEvent: async (ev) => void emittedMissingHash.push(ev) };
+    expect(await noHash.c.handle(s3Event())).toEqual([`collected:${noHash.j.job_id}`]);
+    expect(emittedMissingHash).toEqual([]);
+
+    // 3. Timeout path without job.content_hash must NOT fall back to job.head_sha.
+    const emittedTimeout: unknown[] = [];
+    const noHashTimeout = await setup(job({ check_run_id: 96, object_id: "FND-000123" }));
+    noHashTimeout.deps.api = { postEvent: async (ev) => void emittedTimeout.push(ev) };
+    expect(await noHashTimeout.c.closeWithout(IID, "timed_out", "timeout")).toBe(`timed_out:${noHashTimeout.j.job_id}`);
+    expect(emittedTimeout).toEqual([]);
+
+    // 4. Job row has authoritative object_id + content_hash: conflicting VM manifest fields are completely ignored.
+    const emittedAuthoritative: Record<string, unknown>[] = [];
+    const auth = await setup(
+      job({ check_run_id: 97, object_id: "FND-000123", content_hash: realHash }),
+      archive([["manifest.json", manifest({ object_id: "FND-999999", content_hash: forgedHash })]]),
+    );
+    auth.deps.api = { postEvent: async (ev) => void emittedAuthoritative.push(ev as unknown as Record<string, unknown>) };
+    expect(await auth.c.handle(s3Event())).toEqual([`collected:${auth.j.job_id}`]);
+    expect(emittedAuthoritative).toHaveLength(1);
+    expect(emittedAuthoritative[0]).toMatchObject({ object: "FND-000123", content_hash: realHash });
+  });
 });
 
 describe("result-collector main", () => {

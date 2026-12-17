@@ -38,7 +38,8 @@ export function parseMessage(raw: Buffer): ParsedMessage {
   }
   const head = text.slice(0, headEnd);
   const eol = head.includes("\r\n") || sepLen === 4 ? "\r\n" : "\n";
-  const lines = head.split(/\r?\n/);
+  // Strip bare CR bytes so header smuggling via lone `\r` cannot survive re-serialization (SEC-32).
+  const lines = head.split(/\r?\n/).map((line) => line.replace(/\r/g, ""));
   const headers: Header[] = [];
   for (const line of lines) {
     if (line === "") continue;
@@ -67,6 +68,13 @@ const DROP = new Set([
   "from",
   "reply-to",
   "message-id",
+  "resent-from",
+  "resent-sender",
+  "resent-to",
+  "resent-cc",
+  "resent-bcc",
+  "resent-reply-to",
+  "resent-message-id",
   "dkim-signature",
   "domainkey-signature",
   "arc-seal",

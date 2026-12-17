@@ -180,8 +180,6 @@ export class Collector {
   private buildAttestationPayload(
     job: JobRecord,
     opts: {
-      objectId?: string;
-      contentHash?: string;
       status: ExecutionAttestedPayload["status"];
       exitCode: number;
       durationS: number;
@@ -193,10 +191,11 @@ export class Collector {
     },
   ): ExecutionAttestedPayload | undefined {
     if (job.test) return undefined;
-    // Prefer the dispatcher-recorded DynamoDB subject and hash over the VM manifest.
-    const object = job.object_id ?? opts.objectId;
-    if (!object) return undefined;
-    const contentHash = job.content_hash ?? opts.contentHash ?? job.head_sha;
+    // SEC-07 (T-12): Never trust VM-authored manifest `object_id` / `content_hash` or fall back to `job.head_sha`.
+    // Emit `execution.attested` only when the dispatcher recorded both subject ID and content hash in DynamoDB.
+    const object = job.object_id;
+    const contentHash = job.content_hash;
+    if (!object || !contentHash) return undefined;
     const deliveryKey = `exec-${job.job_id}`;
     const checkRunId = opts.checkRunId ?? job.check_run_id;
     const checkUrl = checkRunId !== undefined
@@ -376,8 +375,6 @@ export class Collector {
     const result = manifest ? { status: manifest.status, exit_code: manifest.exit_code, duration_s: manifest.duration_s, ...(manifest.tests ? { tests: manifest.tests } : {}) } : job.result;
     const attestation = manifest
       ? this.buildAttestationPayload(job, {
-        objectId: manifest.object_id,
-        contentHash: manifest.content_hash,
         status: manifest.status,
         exitCode: manifest.exit_code,
         durationS: manifest.duration_s,

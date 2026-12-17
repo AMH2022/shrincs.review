@@ -40,6 +40,10 @@ export interface SesNotification {
     recipients?: string[];
     spamVerdict?: { status?: string };
     virusVerdict?: { status?: string };
+    spfVerdict?: { status?: string };
+    dkimVerdict?: { status?: string };
+    dmarcVerdict?: { status?: string };
+    dmarcPolicy?: string;
     action?: { type?: string; bucketName?: string; objectKey?: string; objectKeyPrefix?: string };
   };
 }
@@ -56,6 +60,7 @@ export type Outcome =
   | "skipped-loop"
   | "skipped-not-received"
   | "dropped-spam"
+  | "dropped-dmarc"
   | "quota-exhausted";
 
 /** SES error codes that mean "this message will never be accepted", so retrying is useless. */
@@ -92,7 +97,10 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     catch: (error) => error,
   });
 
-  function notice(n: SesNotification, loc: { bucket: string; key: string }, reason: string, size?: number) {
+  const sendRawWithRetry = (raw: Buffer) =>
+    Effect.result(sendRaw(raw).pipe(Effect.retry({ schedule: SEND_RATE_RETRY, times: 3, while: isSendRate })));
+
+  function buildNotice(n: SesNotification, loc: { bucket: string; key: string }, reason: string, size?: number) {
     const h = n.mail?.commonHeaders ?? {};
     const replyTo = firstAddress(h.from?.[0] ?? "") ?? firstAddress(n.mail?.source ?? "");
     const verdict = (v?: { status?: string }) => v?.status ?? "n/a";
@@ -105,6 +113,7 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
       `Date:     ${h.date ?? n.mail?.timestamp ?? "(unknown)"}`,
       `Size:     ${size === undefined ? "(unknown)" : `${size} bytes`}`,
       `Spam:     ${verdict(n.receipt?.spamVerdict)}   Virus: ${verdict(n.receipt?.virusVerdict)}`,
+      `Auth:     spf=${verdict(n.receipt?.spfVerdict)} dkim=${verdict(n.receipt?.dkimVerdict)} dmarc=${verdict(n.receipt?.dmarcVerdict)}`,
       "",
       "The raw message is kept in the mail bucket:",
       `  s3://${loc.bucket}/${loc.key}`,
@@ -112,7 +121,7 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
       `  aws s3 cp s3://${loc.bucket}/${loc.key} ./message.eml`,
       "",
     ].join("\n");
-    const raw = noticeMessage({
+    return noticeMessage({
       from: cfg.forwardFrom,
       to: cfg.forwardTo,
       replyTo,
@@ -120,8 +129,23 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
       text,
       date: ports.now(),
     });
-    return sendRaw(raw);
   }
+
+  const notice = Effect.fnUntraced(function* (
+    n: SesNotification,
+    loc: { bucket: string; key: string },
+    reason: string,
+    okOutcome: Outcome,
+    size?: number,
+  ): Effect.fn.Return<Outcome, unknown> {
+    const sent = yield* sendRawWithRetry(buildNotice(n, loc, reason, size));
+    if (Result.isSuccess(sent)) return okOutcome;
+    if (isDailyQuota(sent.failure)) {
+      ports.log.warn("mail-forwarder.quota-exhausted", { key: loc.key });
+      return "quota-exhausted";
+    }
+    return yield* Effect.fail(sent.failure);
+  });
 
   const forwardNotification = Effect.fnUntraced(function* (n: SesNotification): Effect.fn.Return<Outcome, unknown> {
     if (n.notificationType !== "Received") return "skipped-not-received";
@@ -135,34 +159,45 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     const fromAddrs = (n.mail?.commonHeaders?.from ?? []).map((f) => lower(firstAddress(f) ?? ""));
     if (fromAddrs.includes(self) || lower(n.mail?.source ?? "") === self) return "skipped-loop";
 
+    // SEC-32: Short-circuit spam FIRST (before virus notices, S3 HEAD, or S3 GET) so spam never spends SES quota or bandwidth.
+    if (n.receipt?.spamVerdict?.status === "FAIL") return "dropped-spam";
+
+    // SEC-32: Honor DMARC p=reject before S3 download / forwarding to prevent DMARC laundering and quota DoS.
+    const spfStatus = n.receipt?.spfVerdict?.status;
+    const dkimStatus = n.receipt?.dkimVerdict?.status;
+    const dmarcStatus = n.receipt?.dmarcVerdict?.status;
+    if (dmarcStatus === "FAIL" && lower(n.receipt?.dmarcPolicy ?? "") === "reject") return "dropped-dmarc";
+
     if (n.receipt?.virusVerdict?.status === "FAIL") {
-      yield* notice(n, loc, "virus scan failed");
-      return "notice-virus";
+      return yield* notice(n, loc, "virus scan failed", "notice-virus");
     }
     const head = yield* Effect.tryPromise({ try: () => ports.store.head(loc.bucket, loc.key), catch: (error) => error });
     if (!head) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} not found`));
     // The rewrite changes the header size by well under 4 KiB; skip the download when it cannot fit anyway.
     if (head.size > cfg.maxRawBytes + 4096) {
-      yield* notice(n, loc, "too large for SES", head.size);
-      return "notice-too-large";
+      return yield* notice(n, loc, "too large for SES", "notice-too-large", head.size);
     }
     const raw = yield* Effect.tryPromise({ try: () => ports.store.get(loc.bucket, loc.key), catch: (error) => error });
     if (!raw) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} vanished`));
-    const spam = n.receipt?.spamVerdict?.status === "FAIL";
-    // Spam would spend the shared sending quota that alarms and security reports need; it stays in S3 for review.
-    if (spam) return "dropped-spam";
+
+    const authFailed = spfStatus === "FAIL" || dkimStatus === "FAIL" || dmarcStatus === "FAIL";
+    const hasAuthVerdict = spfStatus !== undefined || dkimStatus !== undefined || dmarcStatus !== undefined;
+    const extra: Record<string, string> = { "X-Shrincs-Forwarded-From-Key": `s3://${loc.bucket}/${loc.key}` };
+    if (hasAuthVerdict || authFailed) {
+      extra["X-Shrincs-Original-Auth"] = `spf=${lower(spfStatus ?? "none")}; dkim=${lower(dkimStatus ?? "none")}; dmarc=${lower(dmarcStatus ?? "none")}`;
+    }
     const out = rewriteForForward(raw, {
       forwardFrom: cfg.forwardFrom,
       via: VIA,
       envelopeSender: n.mail?.source,
-      extra: { "X-Shrincs-Forwarded-From-Key": `s3://${loc.bucket}/${loc.key}` },
+      ...(authFailed ? { subjectPrefix: "[UNVERIFIED-SENDER] " } : {}),
+      extra,
     });
     if (out.raw.length > cfg.maxRawBytes) {
-      yield* notice(n, loc, "too large for SES", raw.length);
-      return "notice-too-large";
+      return yield* notice(n, loc, "too large for SES", "notice-too-large", raw.length);
     }
     // Only a rejection of the original can trigger a notice; never retry a send here.
-    const sent = yield* Effect.result(sendRaw(out.raw).pipe(Effect.retry({ schedule: SEND_RATE_RETRY, times: 3, while: isSendRate })));
+    const sent = yield* sendRawWithRetry(out.raw);
     if (Result.isSuccess(sent)) return "forwarded";
     if (isDailyQuota(sent.failure)) {
       ports.log.warn("mail-forwarder.quota-exhausted", { key: loc.key });
@@ -171,8 +206,7 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     const code = (sent.failure as Error).name;
     if (!PERMANENT.has(code)) return yield* Effect.fail(sent.failure);
     ports.log.warn("mail-forwarder.rejected", { code, key: loc.key });
-    yield* notice(n, loc, `rejected by SES (${code})`, raw.length);
-    return "notice-rejected";
+    return yield* notice(n, loc, `rejected by SES (${code})`, "notice-rejected", raw.length);
   });
 
   return async (event: SnsEvent): Promise<{ outcomes: Outcome[] }> => {

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { PeopleCache, makeTaskApiPort, type TrustedConfig } from "../hygiene/adapters.ts";
-import { formatGateCloseComment, formatRecordPrCloseComment, evaluateGate, type GateInput } from "../hygiene/gate.ts";
+import { formatGateCloseComment, formatRecordPrCloseComment, evaluateGate, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
 import { handleHygiene, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
 import { trainVerdict } from "../hygiene/train-verdict.ts";
 import { reconcileOnce } from "../reconciler/handler.ts";
@@ -67,7 +67,10 @@ describe("backlog Dec 16 verification holds", () => {
     expect(unverified.labels.add).toContain("hygiene:author-unverified");
     expect(unverified.labels.remove).toContain("hygiene:lease-unverified");
     expect(unverified.labels.add).not.toContain("hygiene:lease-unverified");
-    expect(unverified.conclusion).toBe("success");
+    // SEC-08: fail closed on unverified author while keeping waitsOnOthers === true and close === null.
+    expect(unverified.conclusion).toBe("failure");
+    expect(unverified.close).toBeNull();
+    expect(waitsOnOthers(unverified.reasons)).toBe(true);
 
     const leaseDown = evaluateGate(gateBase({ lease: { status: "unreachable" } }), policy);
     expect(leaseDown.reasons).toEqual(["lease-unverified"]);

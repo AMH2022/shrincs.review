@@ -4,7 +4,7 @@ import { AnonymousTokenSource, StaticTokenSource } from "../lib/broker-client.ts
 import type { TokenSource } from "../lib/ports.ts";
 import { fakeFetch, jsonResponse, type FakeRoute } from "../lib/fakes.ts";
 import { httpAttempt, runHttpClient } from "../lib/http-attempt.ts";
-import { API_VERSION, BudgetExhaustedError, DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_MAX_WAIT_MS, DEFAULT_TIMEOUT_MS, effectivePrAuthor, endpointShape, assertOrgRepo, assertOrgWrite, GitHubClient, GitHubError, RateLimitedError, USER_AGENT, hookDeliveryId, isJsonBody, parseHookDeliveries, parseLink } from "../lib/github.ts";
+import { API_VERSION, BudgetExhaustedError, DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_MAX_WAIT_MS, DEFAULT_TIMEOUT_MS, effectivePrAuthor, endpointShape, assertOrgRepo, assertOrgWrite, GitHubClient, GitHubError, RateLimitedError, USER_AGENT, hookDeliveryId, isJsonBody, parseHookDeliveries, parseLink, parsePrBrokerBotUserIds } from "../lib/github.ts";
 
 const API = "https://api.github.test";
 const REPO = "shrincsnet/shrincs.review";
@@ -554,32 +554,64 @@ describe("no writes outside the shrincsnet organisation (protocol F4, ADR 0018)"
   });
 });
 
-describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
-  const bot = { id: 999999, login: "shrincs-review-bot[bot]", type: "Bot" };
-  const botByLoginOnly = { id: 999999, login: "shrincs-review-bot[bot]" };
-  const botByTypeOnly = { id: 999999, login: "custom-app", type: "Bot" };
+describe("effectivePrAuthor (SEC-31: allowlisted PR-broker bot fork PR attribution)", () => {
+  const BROKER_BOT_ID = 999999;
+  const TRUSTED_BOTS = new Set([BROKER_BOT_ID]);
+  const bot = { id: BROKER_BOT_ID, login: "shrincs-review-bot[bot]", type: "Bot" };
+  const thirdPartyBot = { id: 777777, login: "evil-third-party[bot]", type: "Bot" };
 
-  it("attributes bot-opened fork PRs to head.repo.owner", () => {
+  it("attributes fork PRs opened by an allowlisted PR-broker bot user ID to head.repo.owner", () => {
     expect(effectivePrAuthor({
       targetRepo: REPO,
       user: bot,
       headRepoFullName: "alice/shrincs.review",
       headRepoOwner: { id: 42, login: "alice" },
+      prBrokerBotUserIds: TRUSTED_BOTS,
     })).toEqual({ author_id: 42, author_login: "alice" });
 
     expect(effectivePrAuthor({
       targetRepo: REPO,
-      user: botByLoginOnly,
+      user: { id: BROKER_BOT_ID, login: "shrincs-review-bot[bot]" },
       headRepoFullName: "Alice/Shrincs.Review",
       headRepoOwner: { id: 42, login: "Alice" },
+      prBrokerBotUserIds: [BROKER_BOT_ID],
     })).toEqual({ author_id: 42, author_login: "Alice" });
+  });
 
-    expect(effectivePrAuthor({
-      targetRepo: REPO,
-      user: botByTypeOnly,
-      headRepoFullName: "bob/fork",
-      headRepoOwner: { id: 77, login: "bob" },
-    })).toEqual({ author_id: 77, author_login: "bob" });
+  it("fails closed to pr.user when the allowlist is unset/empty or the bot ID is not allowlisted (SEC-31)", () => {
+    const prev = process.env.PR_BROKER_BOT_USER_IDS;
+    delete process.env.PR_BROKER_BOT_USER_IDS;
+    try {
+      // Unset allowlist -> fail closed even for a [bot] user on a fork.
+      expect(effectivePrAuthor({
+        targetRepo: REPO,
+        user: bot,
+        headRepoFullName: "alice/shrincs.review",
+        headRepoOwner: { id: 42, login: "alice" },
+      })).toEqual({ author_id: BROKER_BOT_ID, author_login: "shrincs-review-bot[bot]" });
+
+      // Arbitrary third-party GitHub App installed on a maintainer's fork must NEVER inherit fork-owner privileges.
+      expect(effectivePrAuthor({
+        targetRepo: REPO,
+        user: thirdPartyBot,
+        headRepoFullName: "maintainer/shrincs.review",
+        headRepoOwner: { id: 1, login: "maintainer" },
+        prBrokerBotUserIds: TRUSTED_BOTS,
+      })).toEqual({ author_id: 777777, author_login: "evil-third-party[bot]" });
+
+      // Env fallback parses comma-separated numeric IDs and ignores invalid entries.
+      process.env.PR_BROKER_BOT_USER_IDS = ` ${BROKER_BOT_ID} , not-a-number , 0 , -5 `;
+      expect(parsePrBrokerBotUserIds(process.env.PR_BROKER_BOT_USER_IDS)).toEqual(new Set([BROKER_BOT_ID]));
+      expect(effectivePrAuthor({
+        targetRepo: REPO,
+        user: bot,
+        headRepoFullName: "alice/shrincs.review",
+        headRepoOwner: { id: 42, login: "alice" },
+      })).toEqual({ author_id: 42, author_login: "alice" });
+    } finally {
+      if (prev === undefined) delete process.env.PR_BROKER_BOT_USER_IDS;
+      else process.env.PR_BROKER_BOT_USER_IDS = prev;
+    }
   });
 
   it("keeps the bot's own identity on same-repository bot PRs (e.g. orchestrator)", () => {
@@ -589,6 +621,7 @@ describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
       user: orchestrator,
       headRepoFullName: "ShrincsNet/shrincs.review",
       headRepoOwner: { id: 1, login: "shrincsnet" },
+      prBrokerBotUserIds: new Set([BROKER_BOT_ID, 888888]),
     })).toEqual({ author_id: 888888, author_login: "shrincs-review-orchestrator[bot]" });
   });
 
@@ -598,6 +631,7 @@ describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
       user: { id: 55, login: "collaborator", type: "User" },
       headRepoFullName: "alice/shrincs.review",
       headRepoOwner: { id: 42, login: "alice" },
+      prBrokerBotUserIds: TRUSTED_BOTS,
     })).toEqual({ author_id: 55, author_login: "collaborator" });
 
     for (const badOwner of [undefined, null, { id: 0, login: "alice" }, { id: -5, login: "alice" }, { id: 42, login: "" }]) {
@@ -606,7 +640,8 @@ describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
         user: bot,
         headRepoFullName: "alice/shrincs.review",
         headRepoOwner: badOwner,
-      })).toEqual({ author_id: 999999, author_login: "shrincs-review-bot[bot]" });
+        prBrokerBotUserIds: TRUSTED_BOTS,
+      })).toEqual({ author_id: BROKER_BOT_ID, author_login: "shrincs-review-bot[bot]" });
     }
   });
 });

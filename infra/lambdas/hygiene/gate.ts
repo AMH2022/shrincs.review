@@ -432,7 +432,17 @@ function checkRecordOwnershipAndImmutability(
       if (f.path.startsWith("people/") || (kind === "amendment" && findingId && f.path === `findings/${findingId}/finding.md`)) continue;
       const baseText = input.baseContents[f.path];
       const headText = input.contents[f.path];
-      if (baseText === undefined || headText === undefined) continue;
+      if (baseText === undefined) {
+        // SEC-08: Fail closed rather than silently skipping ownership/immutability checks when base text could not be read.
+        out.push({
+          path: f.path,
+          rule: "gate.base-unreadable",
+          message: `could not read base-branch copy of ${f.path} to verify record ownership and immutability`,
+          level: "error",
+        });
+        continue;
+      }
+      if (headText === undefined) continue;
       try {
         const baseData = parseFrontMatter(baseText, f.path).data;
         const headData = parseFrontMatter(headText, f.path).data;
@@ -510,13 +520,20 @@ function reasonFor(rule: string): ReasonCode {
 
 /**
  * ADR 0047 (no backdating): when the PR changes governance/bug-credits.yaml, compare it with the base branch's copy.
- * A new file is compared with an empty list; a modified file whose base text was not read is not checked here.
+ * A new file is compared with an empty list; a modified file whose base text was not read fails closed (SEC-08).
  */
 function bugCreditChanges(input: GateInput): Issue[] {
   const f = input.files.find((x) => x.path === BUG_CREDITS_PATH);
   if (!f || f.status === "removed") return [];
   const base = f.status === "added" ? "" : input.bugCreditsBase;
-  if (base === undefined) return [];
+  if (base === undefined) {
+    return [{
+      path: BUG_CREDITS_PATH,
+      rule: "bug-credit.base-unreadable",
+      message: `could not read base-branch copy of ${BUG_CREDITS_PATH} to verify bug-credit changes`,
+      level: "error",
+    }];
+  }
   return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
 }
 
@@ -689,12 +706,11 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const treeFlags = input.treeIssues.filter((i) => i.level !== "error");
   for (const f of treeFlags) notes.push(`flag: ${f.rule} ${cleanPath(f.path)}`);
 
-  // When lease verification was unreachable and the task kind is unknown, path rules could not be checked:
-  // fail the check cleanly with `lease-unverified` (never `paths.kind`, issue 3913) so the PR cannot merge unchecked
-  // while `waitsOnOthers` still keeps it off the author's failing-PR attention list.
-  const pathsUnchecked = needsLease && input.lease.status === "unreachable" && !input.lease.task_kind;
-  const failing = [...reasons].filter((x) => x !== "lease-unverified" && x !== "author-unverified");
-  const conclusion = failing.length === 0 && !pathsUnchecked ? "success" : "failure";
+  // SEC-08: Fail closed on any reason, including `lease-unverified` and `author-unverified`, so a PR whose lease,
+  // author tier, open-PR cap, or ID reservations could not be verified never receives a green `shrincs-gate`.
+  // `waitsOnOthers(reasons)` remains true for these waits, keeping the PR open, unclosed, off the author's
+  // failing-PR attention list, and exempt from sweeper staleness.
+  const conclusion = reasons.size === 0 ? "success" : "failure";
 
   // Say a verification hold clears by itself only when nothing else is wrong: beside a failure the author must fix
   // (or a close), "you do not need to push again" would contradict the fix.

@@ -108,7 +108,23 @@ export function parseScope(json: string | undefined, mode: BrokerMode): Record<s
 }
 
 /** Permissions no broker ever mints (03 §2.3 D: Administration, Workflows, Secrets, Environments = None). */
-const FORBIDDEN = new Set(["administration", "workflows", "secrets", "environments", "organization_administration", "members_write"]);
+const FORBIDDEN = new Set([
+  "administration",
+  "workflows",
+  "secrets",
+  "environments",
+  "organization_administration",
+  "members",
+  "actions",
+  "actions_variables",
+  "organization_secrets",
+  "organization_self_hosted_runners",
+  "organization_hooks",
+  "repository_hooks",
+  "dependabot_secrets",
+  "codespaces_secrets",
+  "organization_personal_access_tokens",
+]);
 
 export const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
 
@@ -124,7 +140,9 @@ export async function mintAppJwt(signer: Signer, keyId: string, appId: string, n
 
 /** True when `granted` stays within `scope` (GitHub always adds `metadata: read`). */
 export function withinScope(granted: Record<string, string>, scope: Record<string, string>): boolean {
+  if (!granted || typeof granted !== "object" || Array.isArray(granted)) return false;
   for (const [k, lvl] of Object.entries(granted)) {
+    if (typeof lvl !== "string") return false;
     if (k === "metadata" && lvl === "read") continue;
     const want = scope[k];
     if (!want || (LEVELS[lvl] ?? 99) > (LEVELS[want] ?? 0)) return false;
@@ -228,7 +246,9 @@ export class Broker {
     if (c && now - c.at < TOKEN_CACHE_MS && Date.parse(c.value.expires_at) - now > 5 * 60_000) return c.value;
     const repoName = targetRepo.split("/")[1]!;
     const r = await this.appClient().createInstallationToken(this.config.installationId, { repositories: [repoName], permissions: { ...scope } });
-    if (!withinScope(r.permissions ?? {}, scope)) throw new BrokerRequestError("GitHub granted permissions outside the fixed scope; refusing the token");
+    if (!r.permissions || typeof r.permissions !== "object" || Array.isArray(r.permissions) || !withinScope(r.permissions, scope)) {
+      throw new BrokerRequestError("GitHub granted permissions outside the fixed scope; refusing the token");
+    }
     const value: TokenResult = { token: r.token, expires_at: r.expires_at, permissions: r.permissions };
     this.cache.set(key, { value, at: now });
     return value;

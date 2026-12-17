@@ -230,6 +230,7 @@ export function evidenceDirs(paths: readonly string[]): string[] {
 }
 
 const FINDING_ID_RE = /^findings\/(FND-[0-9]{1,9})\//;
+const ANY_FINDING_DIR_RE = /^findings\/(FND-[^/]+)\//;
 const TVS_ID_RE = /^crosstest\/vectors\/(TVS-[0-9]{1,9})(?:\/|\.md$)/;
 const ADP_ID_RE = /^crosstest\/adapters\/(ADP-[0-9]{1,9})\//;
 const PRF_ID_RE = /^proofs\/registry\/(PRF-[0-9]{1,9})\.md$/;
@@ -243,30 +244,41 @@ export function recordPathForObject(objectId: string): string | undefined {
   return undefined;
 }
 
-/** Infer the primary subject record ID (`FND-*` | `TVS-*` | `ADP-*` | `PRF-*`) from touched PR paths. */
+/**
+ * Infer the single unambiguous subject record ID (`FND-*` | `TVS-*` | `ADP-*` | `PRF-*`) from touched PR paths.
+ * Returns `undefined` when multiple distinct subjects are touched or (for `harness-untrusted`) when evidence and
+ * touched `findings/FND-*` paths do not all belong to the same single finding (SEC-06).
+ */
 export function inferObjectId(jobType: string, paths: readonly string[]): string | undefined {
   const sorted = [...paths].sort();
   if (jobType === "harness-untrusted") {
+    const dirs = evidenceDirs(sorted);
+    if (dirs.length !== 1) return undefined;
+    const evMatch = FINDING_ID_RE.exec(dirs[0]!);
+    if (!evMatch) return undefined;
+    const id = evMatch[1]!;
     for (const p of sorted) {
-      const m = FINDING_ID_RE.exec(p);
-      if (m) return m[1];
+      const m = ANY_FINDING_DIR_RE.exec(p);
+      if (m && m[1] !== id) return undefined;
     }
-    return undefined;
+    return id;
   }
   if (jobType === "crosstest") {
+    const ids = new Set<string>();
     for (const p of sorted) {
       const m = TVS_ID_RE.exec(p) ?? ADP_ID_RE.exec(p);
-      if (m) return m[1];
+      if (m) ids.add(m[1]!);
     }
-    return undefined;
+    return ids.size === 1 ? [...ids][0] : undefined;
   }
   if (jobType === "lean-build" || jobType === "rocq-build") {
-    // Only attest an explicit proof record (`PRF-*`): never fall back to an unrelated finding in the same PR.
+    // Only attest a single explicit proof record (`PRF-*`): never fall back to an unrelated finding in the same PR.
+    const ids = new Set<string>();
     for (const p of sorted) {
       const m = PRF_ID_RE.exec(p);
-      if (m) return m[1];
+      if (m) ids.add(m[1]!);
     }
-    return undefined;
+    return ids.size === 1 ? [...ids][0] : undefined;
   }
   return undefined;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bundle, emptyRepo, findingData, policy } from "../../../checker/test/fixtures.ts";
-import { MAX_CHECK_RUN_PAGES, Sweeper, diffLabels, makeHandler, protectedLabel } from "../sweeper/handler.ts";
+import { MAX_CHECK_RUN_PAGES, Sweeper, diffLabels, isTrustedMaintainerPull, makeHandler, protectedLabel, type SweepPullMetadata } from "../sweeper/handler.ts";
 import { REQUIRED_ENV, configFromEnv } from "../sweeper/main.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps } from "../sweeper/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
@@ -10,7 +10,8 @@ const DAY = 86_400_000;
 
 interface World {
   discussions: SweepDiscussion[];
-  pulls: (SweepPull & { mergeable?: boolean | null; checks?: SweepCheckRun[]; closed?: string })[];
+  pulls: (SweepPull & Partial<SweepPullMetadata> & { mergeable?: boolean | null; checks?: SweepCheckRun[]; closed?: string })[];
+  maintainers?: { id: number; login: string; since: string; reason: string; granted_by: string }[];
 }
 
 function gate(n: number, conclusion: string, startedDaysAgo: number, now: number): SweepCheckRun {
@@ -21,12 +22,20 @@ function setup(w: World, over: Partial<SweeperDeps["config"]> = {}) {
   const clock = new Clock();
   let state: string | undefined;
   const calls = { events: [] as Record<string, unknown>[], loads: 0 };
-  const repo = emptyRepo({ findings: [bundle(findingData("FND-000001", { claimed_severity: "high" }))] });
+  const repo = emptyRepo({
+    findings: [bundle(findingData("FND-000001", { claimed_severity: "high" }))],
+    governance: { maintainers: w.maintainers ?? [], badges: [], exceptions: [], conflicts: [] },
+  });
   const open = () => w.pulls.filter((p) => !p.closed);
   const deps: SweeperDeps = {
     config: { gateCheckName: "shrincs-gate", gateAppSlug: "shrincs-review-bot", findingsCategory: "findings", staleWarnDays: 3, staleCloseDays: 7, conflictCloseDays: 3, pageSize: 2, maxApiCalls: 500, ...over },
     github: {
-      listPulls: async ({ page, per_page }) => open().slice((page - 1) * per_page, page * per_page).map((p) => structuredClone({ number: p.number, draft: p.draft, head: p.head, labels: p.labels })),
+      listPulls: async ({ page, per_page }) => open().slice((page - 1) * per_page, page * per_page).map((p) => structuredClone({
+        number: p.number, draft: p.draft, head: p.head, labels: p.labels,
+        ...(p.user !== undefined ? { user: p.user } : {}),
+        ...(p.base !== undefined ? { base: p.base } : {}),
+        ...(p.sameRepository !== undefined ? { sameRepository: p.sameRepository } : {}),
+      })),
       getPull: async (n) => {
         const p = w.pulls.find((x) => x.number === n)!;
         return { mergeable: p.mergeable === undefined ? true : p.mergeable, mergeable_state: p.mergeable === false ? "dirty" : "clean" };
@@ -263,14 +272,15 @@ describe("sweeper", () => {
     });
   });
 
-  it("supports hourly PR re-sweeps within the same UTC day while exempting limit-open-prs, drafts and m/ PRs from close", async () => {
+  it("supports hourly PR re-sweeps within the same UTC day while exempting limit-open-prs, drafts and trusted maintainer m/ PRs from close", async () => {
     const start = Date.parse("2026-12-10T12:00:00Z");
     const summary = (reasons: string) => ({ summary: "```\nstatus: failure\nreasons: " + reasons + "\nerrors: 1\nflags: 0\n```" });
     const { deps, w, calls, clock } = setup({
       discussions: [],
+      maintainers: [{ id: 100, login: "rob", since: "2026-01-01", reason: "founder", granted_by: "init" }],
       pulls: [
         pull(1, "t/TASK-000001/3/FND-000001", [], { checks: [{ ...gate(1, "failure", 1, start), output: summary("limit-open-prs") }] }),
-        pull(2, "m/platform-change", [], { mergeable: false, checks: [{ ...gate(2, "failure", 1, start), output: summary("schema") }] }),
+        pull(2, "m/platform-change", [], { user: { id: 100, login: "rob" }, mergeable: false, checks: [{ ...gate(2, "failure", 1, start), output: summary("schema") }] }),
         pull(3, "t/TASK-000002/4", [], { draft: true, mergeable: false, checks: [{ ...gate(3, "failure", 1, start), output: summary("schema") }] }),
         pull(4, "t/TASK-000003/5", [], { checks: [{ ...gate(4, "failure", 1, start), output: summary("schema") }] }),
       ],
@@ -295,6 +305,51 @@ describe("sweeper", () => {
     expect(r2.done).toBe(true);
     expect(r2.closed).toEqual([{ pr: 5, reason: "stale" }]);
     expect(calls.loads).toBe(1);
+  });
+
+  it("does not exempt untrusted fork PRs named m/* from staleness/conflict closure", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const { deps, w } = setup({
+      discussions: [],
+      maintainers: [{ id: 100, login: "rob", since: "2026-01-01", reason: "founder", granted_by: "init" }],
+      pulls: [
+        // Fork PR named m/* by a non-maintainer -> closed as stale.
+        pull(1, "m/spoofed-platform", [], {
+          user: { id: 999, login: "mallory" },
+          head: { sha: sha(1), ref: "m/spoofed-platform", repo: { full_name: "mallory/shrincs.review" } },
+          base: { repo: { full_name: "shrincsnet/shrincs.review" } },
+          checks: [gate(1, "failure", 8, now)],
+        }),
+        // Maintainer PR named m/* -> exempted.
+        pull(2, "m/real-platform", [], {
+          user: { id: 100, login: "rob" },
+          head: { sha: sha(2), ref: "m/real-platform", repo: { full_name: "rob/shrincs.review" } },
+          base: { repo: { full_name: "shrincsnet/shrincs.review" } },
+          checks: [gate(2, "failure", 8, now)],
+        }),
+      ],
+    });
+    const r = await new Sweeper(deps).run();
+    expect(r.closed).toEqual([{ pr: 1, reason: "stale" }]);
+    expect(w.pulls[0]!.closed).toBe("stale");
+    expect(w.pulls[1]!.closed).toBeUndefined();
+
+    // Unit check for fallback when roster is empty: only same-repo m/* is exempted; fork m/* fails closed.
+    const emptyRoster = { ids: new Set<number>(), logins: new Set<string>() };
+    expect(isTrustedMaintainerPull({
+      number: 10, draft: false, labels: [],
+      head: { sha: sha(10), ref: "m/x", repo: { full_name: "shrincsnet/shrincs.review" } },
+      base: { repo: { full_name: "shrincsnet/shrincs.review" } },
+    }, emptyRoster)).toBe(true);
+    expect(isTrustedMaintainerPull({
+      number: 11, draft: false, labels: [],
+      head: { sha: sha(11), ref: "m/x", repo: { full_name: "mallory/shrincs.review" } },
+      base: { repo: { full_name: "shrincsnet/shrincs.review" } },
+    }, emptyRoster)).toBe(false);
+    expect(isTrustedMaintainerPull({
+      number: 12, draft: false, labels: [],
+      head: { sha: sha(12), ref: "m/x" },
+    }, emptyRoster)).toBe(false);
   });
 });
 

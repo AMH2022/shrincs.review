@@ -920,16 +920,36 @@ export function parseHookDeliveries(text: string): GhHookDelivery[] {
   return v as GhHookDelivery[];
 }
 
+/** Parse comma-separated positive numeric GitHub bot user IDs for `PR_BROKER_BOT_USER_IDS`. Invalid entries are ignored (fail-closed). */
+export function parsePrBrokerBotUserIds(raw: string | undefined): ReadonlySet<number> {
+  const out = new Set<number>();
+  if (!raw) return out;
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!/^[1-9]\d{0,15}$/.test(trimmed)) continue;
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n) && n > 0) out.add(n);
+  }
+  return out;
+}
+
 export interface EffectivePrAuthorInput {
   targetRepo: string | null | undefined;
   user: { id?: number | null; login?: string | null; type?: string | null } | null | undefined;
   headRepoFullName?: string | null | undefined;
   headRepoOwner?: { id?: number | null; login?: string | null } | null | undefined;
+  /**
+   * Explicit allowlist of trusted PR-broker numeric bot user IDs (SEC-31).
+   * When omitted, falls back to parsing `process.env.PR_BROKER_BOT_USER_IDS`.
+   * Fails closed to `user` when the allowlist is empty or `user.id` is not in it.
+   */
+  prBrokerBotUserIds?: ReadonlySet<number> | readonly number[];
 }
 
 /**
- * Attribute bot-opened fork PRs (created via `POST /api/v1/pulls` / `shrincs-review-broker-pulls`) to the fork's owner
- * (`head.repo.owner`), while keeping same-repository bot PRs (e.g. `orchestrator`) attributed to the bot account itself.
+ * Attribute fork PRs opened by an allowlisted platform PR-broker bot (created via `POST /api/v1/pulls` /
+ * `shrincs-review-broker-pulls`) to the fork's owner (`head.repo.owner`), while keeping same-repository bot PRs
+ * (e.g. `orchestrator`) and all non-allowlisted bots/users attributed to `pr.user` itself.
  */
 export function effectivePrAuthor(input: EffectivePrAuthorInput): { author_id: number; author_login: string } {
   const userId = typeof input.user?.id === "number" && Number.isFinite(input.user.id) ? input.user.id : 0;
@@ -937,10 +957,15 @@ export function effectivePrAuthor(input: EffectivePrAuthorInput): { author_id: n
   const headFull = typeof input.headRepoFullName === "string" ? input.headRepoFullName.trim() : "";
   const target = typeof input.targetRepo === "string" ? input.targetRepo.trim() : "";
   const isFork = headFull.length > 0 && target.length > 0 && headFull.toLowerCase() !== target.toLowerCase();
-  const isBot = input.user?.type === "Bot" || /\[bot\]$/i.test(userLogin);
+  const allowedIds: ReadonlySet<number> = input.prBrokerBotUserIds === undefined
+    ? parsePrBrokerBotUserIds(process.env.PR_BROKER_BOT_USER_IDS)
+    : input.prBrokerBotUserIds instanceof Set
+      ? input.prBrokerBotUserIds
+      : new Set(input.prBrokerBotUserIds);
+  const isTrustedBrokerBot = Number.isSafeInteger(userId) && userId > 0 && allowedIds.has(userId);
   const ownerId = input.headRepoOwner?.id;
   const ownerLogin = typeof input.headRepoOwner?.login === "string" ? input.headRepoOwner.login.trim() : "";
-  if (isFork && isBot && typeof ownerId === "number" && Number.isSafeInteger(ownerId) && ownerId > 0 && ownerLogin.length > 0) {
+  if (isFork && isTrustedBrokerBot && typeof ownerId === "number" && Number.isSafeInteger(ownerId) && ownerId > 0 && ownerLogin.length > 0) {
     return { author_id: ownerId, author_login: ownerLogin };
   }
   return { author_id: userId, author_login: userLogin };

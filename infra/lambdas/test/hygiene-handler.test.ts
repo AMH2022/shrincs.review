@@ -1047,3 +1047,44 @@ describe("hygiene logs a failed PR comment and carries on", () => {
     expect(logs.map((l) => l.fields)).toEqual([{ pr: 5, stage: "record-pr-feedback", error_tag: "TypeError", error: "fetch failed" }]);
   }));
 });
+
+describe("SEC-08: label-before-check ordering and fail-closed hold publication", () => {
+  it("applies setLabels strictly before postCheckRun on every PR gate evaluation", async () => {
+    const order: string[] = [];
+    const { deps, calls } = fake();
+    const origLabels = deps.github.setLabels;
+    const origCheck = deps.github.postCheckRun;
+    deps.github.setLabels = async (n, c) => {
+      order.push("setLabels");
+      return origLabels(n, c);
+    };
+    deps.github.postCheckRun = async (r) => {
+      order.push("postCheckRun");
+      return origCheck(r);
+    };
+    await handleHygiene(ev(), deps);
+    expect(order).toEqual(["setLabels", "postCheckRun"]);
+    expect(calls.checks).toHaveLength(1);
+  });
+
+  it("never posts shrincs-gate when applying a hold label fails", async () => {
+    const labelErr = new Error("GitHub labels API 500");
+    const { deps, calls } = fake({
+      api: { person: async () => { throw new Error("Task API outage"); } },
+      gh: { setLabels: async () => { throw labelErr; } },
+    });
+    await expect(handleHygiene(ev(), deps)).rejects.toBe(labelErr);
+    expect(calls.checks).toEqual([]);
+  });
+
+  it("posts a failing (wait-only) shrincs-gate check when author verification is unavailable", async () => {
+    const { deps, calls } = fake({
+      api: { person: async () => { throw new Error("Task API outage"); } },
+    });
+    await handleHygiene(ev(), deps);
+    expect(calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:author-unverified"]) });
+    expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
+    expect((calls.checks[0] as { output: { summary: string } }).output.summary).toContain("reasons: author-unverified");
+    expect(calls.closed).toEqual([]);
+  });
+});

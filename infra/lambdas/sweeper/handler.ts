@@ -75,6 +75,54 @@ export interface SweepResult {
   skipped?: "base-missing";
 }
 
+/** Optional extra PR metadata forwarded by GitHub REST payloads for maintainer verification. */
+export interface SweepPullMetadata {
+  user?: { id?: number | null; login?: string | null } | null;
+  head: SweepPull["head"] & { repo?: { full_name?: string | null } | null };
+  base?: { repo?: { full_name?: string | null } | null } | null;
+  sameRepository?: boolean;
+}
+
+export interface MaintainerRoster {
+  ids: ReadonlySet<number>;
+  logins: ReadonlySet<string>;
+}
+
+/**
+ * Only exempt an `m/*` branch from staleness/conflict closure when its author is in the trusted maintainer roster
+ * (or, when the roster is unavailable, when the PR originates from the same repository rather than a fork).
+ */
+export function isTrustedMaintainerPull(
+  p: SweepPull & Partial<SweepPullMetadata>,
+  roster: MaintainerRoster,
+): boolean {
+  const branchInfo = parseBranch(p.head.ref);
+  if (branchInfo?.kind !== "maintainer") return false;
+  const hasRoster = roster.ids.size > 0 || roster.logins.size > 0;
+  const userId = typeof p.user?.id === "number" && Number.isSafeInteger(p.user.id) && p.user.id > 0 ? p.user.id : undefined;
+  const userLogin = typeof p.user?.login === "string" && p.user.login.trim().length > 0 ? p.user.login.trim().toLowerCase() : undefined;
+  const headRepo = typeof p.head.repo?.full_name === "string" && p.head.repo.full_name.trim().length > 0 ? p.head.repo.full_name.trim().toLowerCase() : undefined;
+  const baseRepo = typeof p.base?.repo?.full_name === "string" && p.base.repo.full_name.trim().length > 0 ? p.base.repo.full_name.trim().toLowerCase() : undefined;
+  const sameRepo = typeof p.sameRepository === "boolean"
+    ? p.sameRepository
+    : headRepo !== undefined && baseRepo !== undefined
+      ? headRepo === baseRepo
+      : undefined;
+
+  if (hasRoster) {
+    if (userId !== undefined || userLogin !== undefined) {
+      return (userId !== undefined && roster.ids.has(userId)) || (userLogin !== undefined && roster.logins.has(userLogin));
+    }
+    return sameRepo === true;
+  }
+  return sameRepo === true;
+}
+
+type InternalSweeperState = SweeperState & {
+  maintainer_ids?: number[];
+  maintainer_logins?: string[];
+};
+
 const outOfBudget = { _tag: "Sweeper.OutOfBudget" } as const;
 
 export class Sweeper {
@@ -87,10 +135,10 @@ export class Sweeper {
     return yield* Effect.tryPromise(f);
   }
 
-  private loadState(raw: string | undefined, day: string, nowMs: number): SweeperState {
-    let s: SweeperState | undefined;
+  private loadState(raw: string | undefined, day: string, nowMs: number): InternalSweeperState {
+    let s: InternalSweeperState | undefined;
     try {
-      s = raw ? (JSON.parse(raw) as SweeperState) : undefined;
+      s = raw ? (JSON.parse(raw) as InternalSweeperState) : undefined;
     } catch {
       s = undefined;
     }
@@ -100,7 +148,12 @@ export class Sweeper {
     if (s.phase === "done" && resweepMs !== undefined) {
       const doneAt = s.completed_at ? Date.parse(s.completed_at) : 0;
       if (!Number.isFinite(doneAt) || nowMs - doneAt >= resweepMs) {
-        return { version: 1, day, phase: "prs", cursor: "1", conflict_since, ...(s.main_sha ? { main_sha: s.main_sha } : {}) };
+        return {
+          version: 1, day, phase: "prs", cursor: "1", conflict_since,
+          ...(s.main_sha ? { main_sha: s.main_sha } : {}),
+          ...(s.maintainer_ids ? { maintainer_ids: s.maintainer_ids } : {}),
+          ...(s.maintainer_logins ? { maintainer_logins: s.maintainer_logins } : {}),
+        };
       }
     }
     return s;
@@ -124,6 +177,9 @@ export class Sweeper {
       if (st.phase === "discussions") {
         const main = yield* Effect.tryPromise(() => this.d.loadMain());
         st.main_sha = main.sha;
+        const roster = main.repo.governance?.maintainers ?? [];
+        st.maintainer_ids = roster.map((m) => m.id).filter((id) => Number.isSafeInteger(id) && id > 0);
+        st.maintainer_logins = roster.map((m) => m.login.trim().toLowerCase()).filter(Boolean);
         const derived = deriveAll(main.repo, defaultContext(main.policy, main.repo, now));
         const byId = new Map(derived.findings.map((f) => [f.id, f]));
         for (;;) {
@@ -176,14 +232,18 @@ export class Sweeper {
     return diff.add.length || diff.remove.length ? 1 : 0;
   }
 
-  private *pull(p: SweepPull, st: SweeperState, res: SweepResult) {
+  private *pull(p: SweepPull, st: InternalSweeperState, res: SweepResult) {
     const c = this.d.config;
     const now = this.d.now().getTime();
     const current = p.labels.map((l) => l.name);
     const desired: string[] = [];
     const owned = new Set<string>([STALE, CONFLICT]);
     const branchInfo = parseBranch(p.head.ref);
-    const isMaintainerOrDraft = p.draft || branchInfo?.kind === "maintainer";
+    const roster: MaintainerRoster = {
+      ids: new Set(st.maintainer_ids ?? []),
+      logins: new Set((st.maintainer_logins ?? []).map((l) => l.toLowerCase())),
+    };
+    const isMaintainerOrDraft = p.draft || isTrustedMaintainerPull(p, roster);
     const kind = KIND_LABEL[branchInfo?.kind ?? "deliverable"];
     if (kind) desired.push(kind);
 

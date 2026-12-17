@@ -665,7 +665,13 @@ export const postCheckRunEffect = Effect.fn("hygiene.github.postCheckRun")(funct
   });
 });
 
-export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, event: NormalizedEvent): GithubPort {
+export function makeGithubPort(
+  gh: GitHubClient,
+  trees: HeadTrees,
+  trusted: TrustedConfig,
+  event: NormalizedEvent,
+  opts?: { prBrokerBotUserIds?: ReadonlySet<number> | readonly number[] },
+): GithubPort {
   const pulls = new Map<number, Promise<GhPull>>();
   const pull = (n: number) => {
     let p = pulls.get(n);
@@ -683,6 +689,7 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       user: p.user,
       headRepoFullName: p.head.repo?.full_name,
       headRepoOwner: p.head.repo?.owner,
+      ...(opts?.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: opts.prBrokerBotUserIds } : {}),
     });
     return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, draft: Boolean(p.draft), changed_files: p.changed_files };
   });

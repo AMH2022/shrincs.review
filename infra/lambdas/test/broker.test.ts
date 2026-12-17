@@ -79,11 +79,22 @@ describe("broker", () => {
     expect(f.requests.length).toBe(2);
   });
 
-  it("refuses a token GitHub granted wider than the fixed scope", async () => {
+  it("refuses a token GitHub granted wider than the fixed scope or with missing/malformed permissions", async () => {
     const { broker } = setup({}, { contents: "write", checks: "write", metadata: "read" });
     await expect(broker.installationToken()).rejects.toThrow(/outside the fixed scope/);
     expect(withinScope({ contents: "read", metadata: "read" }, { contents: "write" })).toBe(true);
     expect(withinScope({ issues: "read" }, { contents: "write" })).toBe(false);
+
+    // Malformed / missing permissions in GitHub response must fail closed (never coerce to `{}`).
+    for (const badPerms of [undefined, null, [], "write", 42]) {
+      const bad = setup({}, undefined, (r) => {
+        if (r.method === "POST" && r.url.pathname === "/app/installations/42/access_tokens") {
+          return jsonResponse({ token: "ghs_bad_perms", expires_at: new Date(T0 + 3600_000).toISOString(), permissions: badPerms }, 201);
+        }
+        return undefined;
+      });
+      await expect(bad.broker.installationToken()).rejects.toThrow(/outside the fixed scope/);
+    }
   });
 
   it("validates BROKER_SCOPE and refuses forbidden permissions", () => {
@@ -91,6 +102,20 @@ describe("broker", () => {
     expect(() => parseScope("[]", "installation-token")).toThrow(BrokerConfigError);
     expect(() => parseScope("{}", "installation-token")).toThrow(/empty/);
     expect(() => parseScope('{"workflows":"write"}', "installation-token")).toThrow(/never brokered/);
+    for (const perm of [
+      "members",
+      "actions",
+      "actions_variables",
+      "organization_secrets",
+      "organization_self_hosted_runners",
+      "organization_hooks",
+      "repository_hooks",
+      "dependabot_secrets",
+      "codespaces_secrets",
+      "organization_personal_access_tokens",
+    ]) {
+      expect(() => parseScope(JSON.stringify({ [perm]: "read" }), "installation-token")).toThrow(/never brokered/);
+    }
     expect(() => parseScope('{"contents":"admin"}', "installation-token")).toThrow(/read or write/);
     expect(parseScope(undefined, "reconciler")).toEqual({});
   });

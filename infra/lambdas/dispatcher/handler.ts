@@ -126,10 +126,26 @@ export function parseMessage(body: string): DispatchMessage | undefined {
   return undefined;
 }
 
-/** A PR event the dispatcher acts on: opened/synchronize/reopened, open, with a well-formed head SHA. */
-export function jobWorthy(ev: NormalizedEvent): ev is NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> } {
-  return JOB_EVENTS.has(ev.kind) && !!ev.pr && ev.pr.state === "open" && SHA_RE.test(ev.pr.head_sha) && Number.isInteger(ev.pr.number) && ev.pr.number > 0
-    && Number.isInteger(ev.pr.author_id) && ev.pr.author_id > 0;
+/** A PR event the dispatcher acts on: opened/synchronize/reopened, open, matching repo/baseRef, with a well-formed head SHA. */
+export function jobWorthy(
+  ev: NormalizedEvent,
+  opts?: { baseRef?: string; contentRepo?: string },
+): ev is NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> } {
+  if (
+    !JOB_EVENTS.has(ev.kind) ||
+    !ev.pr ||
+    ev.pr.state !== "open" ||
+    !SHA_RE.test(ev.pr.head_sha) ||
+    !Number.isInteger(ev.pr.number) ||
+    ev.pr.number <= 0 ||
+    !Number.isInteger(ev.pr.author_id) ||
+    ev.pr.author_id <= 0
+  ) {
+    return false;
+  }
+  if (opts?.baseRef && ev.pr.base_ref !== opts.baseRef) return false;
+  if (opts?.contentRepo && ev.repo !== opts.contentRepo) return false;
+  return true;
 }
 
 /**
@@ -225,7 +241,7 @@ export class Dispatcher {
     if (msg.type === "requeue") return [yield* this.requeue(msg.job_id, msg.deferrals ?? 0)];
     if (mode !== "live") return ["quarantine:ignored"];
     const ev = msg.event;
-    if (!jobWorthy(ev)) return ["ignored"];
+    if (!jobWorthy(ev, { baseRef: this.d.config.baseRef, contentRepo: this.d.config.contentRepo })) return ["ignored"];
     if (msg.type === "event") {
       // Debounce (03 §2.3 B, 2 minutes): remember the newest head and look again when the window has passed.
       // A late delivery (reconciler redelivery, SQS retry) of an older push must not move `latest` back: it would
@@ -246,6 +262,13 @@ export class Dispatcher {
     const out: Outcome[] = [];
     const cancelled = yield* this.cancelObsoleteJobs(ev.pr.number, ev.pr.head_sha);
     if (cancelled.length) out.push(`cancelled:${cancelled.join(",")}`);
+    // SEC-06 / T-10: verify the PR is still open (and targets baseRef at this head) before diffing or consuming quota.
+    if (this.d.github.getPr) {
+      const livePr = yield* dispatchCall(() => this.d.github.getPr!(ev.pr.number));
+      if (!livePr || livePr.state !== "open") return [...out, "pr-not-open"];
+      if (livePr.base_ref !== undefined && this.d.config.baseRef && livePr.base_ref !== this.d.config.baseRef) return [...out, "ignored"];
+      if (livePr.head_sha !== undefined && livePr.head_sha !== ev.pr.head_sha) return [...out, "superseded"];
+    }
     const { files } = yield* dispatchCall(() => this.d.github.compareCommits(this.d.config.baseRef, ev.pr.head_sha));
     const nonRemoved = files.filter((f) => f.status !== "removed");
     const touched = nonRemoved.map((f) => f.filename);
@@ -442,6 +465,12 @@ export class Dispatcher {
     if (!parent.test) {
       const latest = yield* dispatchCall(() => this.d.jobs.getItem(latestKey(parent.pr)));
       if (latest && latest.kind === "latest" && latest.head_sha !== parent.head_sha) return "superseded";
+      if (this.d.github.getPr) {
+        const livePr = yield* dispatchCall(() => this.d.github.getPr!(parent.pr));
+        if (!livePr || livePr.state !== "open") return "pr-not-open";
+        if (livePr.base_ref !== undefined && this.d.config.baseRef && livePr.base_ref !== this.d.config.baseRef) return "ignored";
+        if (livePr.head_sha !== undefined && livePr.head_sha !== parent.head_sha) return "superseded";
+      }
     }
     const id = parent.test ? `${parent.job_id}-a2` : jobId(parent.pr, parent.job_type, parent.head_sha, 2);
     const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));

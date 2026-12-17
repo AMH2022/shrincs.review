@@ -169,10 +169,63 @@ describe("mail-forwarder: forwarding", () => {
     expect(bodyOf(s).equals(Buffer.from([0, 1, 0xfe, 0xff, 0x0d, 0x0a]))).toBe(true);
   });
 
-  it("keeps SES spam verdict FAIL in S3 and spends no sending quota on it", async () => {
-    const { mail, fwd } = setup();
-    expect((await fwd(sns(notification({ spamVerdict: { status: "FAIL" } })))).outcomes).toEqual(["dropped-spam"]);
+  it("keeps SES spam verdict FAIL in S3 and spends no sending quota, S3 head/get, or virus notices on it (SEC-32)", async () => {
+    const { store, mail, fwd } = setup(Buffer.alloc(20_000_000, 0x61));
+    const head = vi.spyOn(store, "head");
+    expect((await fwd(sns(notification({ spamVerdict: { status: "FAIL" }, virusVerdict: { status: "FAIL" } })))).outcomes).toEqual(["dropped-spam"]);
     expect(mail.sent).toHaveLength(0);
+    expect(head).not.toHaveBeenCalled();
+    expect(store.gets).toBe(0);
+  });
+
+  it("drops DMARC FAIL with p=reject before S3 download and tags/emits original auth when SPF/DKIM/DMARC fail (SEC-32)", async () => {
+    // DMARC fail + p=reject -> dropped without S3 read or SES send.
+    const rej = setup();
+    const head = vi.spyOn(rej.store, "head");
+    expect((await rej.fwd(sns(notification({
+      spfVerdict: { status: "FAIL" },
+      dkimVerdict: { status: "FAIL" },
+      dmarcVerdict: { status: "FAIL" },
+      dmarcPolicy: "reject",
+    })))).outcomes).toEqual(["dropped-dmarc"]);
+    expect(head).not.toHaveBeenCalled();
+    expect(rej.store.gets).toBe(0);
+    expect(rej.mail.sent).toHaveLength(0);
+
+    // SPF fail (without DMARC reject) -> forwards with [UNVERIFIED-SENDER] prefix and X-Shrincs-Original-Auth header.
+    const unverified = setup("From: Alice <alice@example.com>\r\nSubject: Hello\r\n\r\nbody\r\n");
+    expect((await unverified.fwd(sns(notification({
+      spfVerdict: { status: "FAIL" },
+      dkimVerdict: { status: "PASS" },
+      dmarcVerdict: { status: "NONE" },
+    })))).outcomes).toEqual(["forwarded"]);
+    const s = unverified.mail.sent[0]!;
+    expect(header(s.raw, "subject")).toBe("[UNVERIFIED-SENDER] Hello");
+    expect(header(s.raw, "x-shrincs-original-auth")).toBe("spf=fail; dkim=pass; dmarc=none");
+  });
+
+  it("strips bare CR bytes and drops Resent-* headers (SEC-32)", () => {
+    const raw = Buffer.from([
+      "From: Alice <alice@example.com>",
+      "Subject: test\rBcc: smuggled@evil.example",
+      "Resent-From: spoof@evil.example",
+      "Resent-Sender: spoof@evil.example",
+      "Resent-To: victim@example.net",
+      "Resent-Cc: victim2@example.net",
+      "Resent-Bcc: hidden@evil.example",
+      "Resent-Reply-To: evil@evil.example",
+      "Resent-Message-ID: <resent@evil.example>",
+      "",
+      "body",
+    ].join("\n"), "latin1");
+    const parsed = parseMessage(raw);
+    expect(parsed.headers.some((h) => h.raw.includes("\r"))).toBe(false);
+    const out = rewriteForForward(raw, { forwardFrom: FROM, via: "via shrincs.review" });
+    const names = headerNames(out.raw);
+    for (const h of ["resent-from", "resent-sender", "resent-to", "resent-cc", "resent-bcc", "resent-reply-to", "resent-message-id", "bcc"]) {
+      expect(names).not.toContain(h);
+    }
+    expect(out.raw.toString("latin1").split("\n\n")[0]).not.toContain("\r");
   });
 
   it("cannot be tricked into header injection through the From display name", () => {
@@ -229,6 +282,19 @@ describe("mail-forwarder: notices instead of the original", () => {
     expect((await fwd(sns(notification({ virusVerdict: { status: "FAIL" } })))).outcomes).toEqual(["notice-virus"]);
     expect(store.gets).toBe(0);
     expect(mail.sent[0]!.raw.toString("latin1")).not.toContain(ATTACHMENT);
+  });
+
+  it("notices retry sending-rate throttling and degrade cleanly to quota-exhausted on daily quota errors (SEC-32)", async () => {
+    const a = setup();
+    const rate = Object.assign(new Error("Maximum sending rate exceeded."), { name: "Throttling" });
+    const sendA = vi.spyOn(a.mail, "sendRaw").mockRejectedValueOnce(rate).mockResolvedValueOnce("ok");
+    expect((await a.fwd(sns(notification({ virusVerdict: { status: "FAIL" } })))).outcomes).toEqual(["notice-virus"]);
+    expect(sendA).toHaveBeenCalledTimes(2);
+
+    const b = setup();
+    const quota = Object.assign(new Error("Daily message quota exceeded."), { name: "Throttling" });
+    vi.spyOn(b.mail, "sendRaw").mockRejectedValue(quota);
+    expect((await b.fwd(sns(notification({ virusVerdict: { status: "FAIL" } })))).outcomes).toEqual(["quota-exhausted"]);
   });
 });
 

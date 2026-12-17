@@ -98,6 +98,8 @@ export interface IngestDeps {
   botSenderLogins?: ReadonlySet<string>;
   /** Optional override for maximum webhook body bytes (`MAX_BODY_BYTES`). */
   maxBodyBytes?: number;
+  /** Explicit allowlist of trusted PR-broker numeric bot user IDs for `effectivePrAuthor` (SEC-31). */
+  prBrokerBotUserIds?: ReadonlySet<number> | readonly number[];
   /** When set, also route to merge-queue / site-deployer / orchestrator (sideRoutesFor). */
   sideRoutes?: SideRouteConfig;
 }
@@ -132,7 +134,12 @@ function num(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
-export function normalize(eventName: string, delivery: string, p: Json): NormalizedEvent {
+export function normalize(
+  eventName: string,
+  delivery: string,
+  p: Json,
+  opts?: { prBrokerBotUserIds?: ReadonlySet<number> | readonly number[] },
+): NormalizedEvent {
   const action = str(p.action);
   const ev: NormalizedEvent = {
     kind: action ? `${eventName}.${action}` : eventName,
@@ -148,6 +155,7 @@ export function normalize(eventName: string, delivery: string, p: Json): Normali
       user: { id: num(pr.user?.id), login: str(pr.user?.login), type: str(pr.user?.type) },
       headRepoFullName: headRepo,
       headRepoOwner: { id: num(pr.head?.repo?.owner?.id), login: str(pr.head?.repo?.owner?.login) },
+      ...(opts?.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: opts.prBrokerBotUserIds } : {}),
     });
     ev.pr = {
       number: num(pr.number) ?? 0,
@@ -296,7 +304,11 @@ export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<Inge
   if (!eventName || !delivery || !DELIVERY_ID_RE.test(delivery)) return { status: 400, outcome: "bad-request" };
   let payload: Json;
   try {
-    payload = JSON.parse(req.body) as Json;
+    const parsed: unknown = JSON.parse(req.body);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { status: 400, outcome: "bad-request" };
+    }
+    payload = parsed as Json;
   } catch {
     return { status: 400, outcome: "bad-request" };
   }
@@ -360,7 +372,12 @@ const deliverWebhook = Effect.fnUntraced(function* (
   const archived = yield* fanoutIO({ operation: "audit" }, () => deps.putIfAbsent(`audit/${delivery}`, body));
   if (!dd && !archived) return { status: 200, outcome: "duplicate" };
   if (dd || routes.length) {
-    const ev = normalize(eventName, delivery, payload);
+    const ev = normalize(
+      eventName,
+      delivery,
+      payload,
+      deps.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: deps.prBrokerBotUserIds } : undefined,
+    );
     for (const route of routes) {
       if (dd && (yield* fanoutIO({ operation: "route-done", route }, () => dd.routeDone(h, route)))) continue;
       yield* fanoutIO({ operation: "send", route }, () => deps.send(route, ev));

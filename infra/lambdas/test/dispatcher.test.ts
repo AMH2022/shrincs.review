@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { createHash } from "node:crypto";
 import { hashRecordMarkdown } from "../../../checker/src/auto-review.ts";
-import { Dispatcher, jobFile, limitBytes, makeHandler, parseMessage, parseTestMessage, verifySha256, type DispatchMessage } from "../dispatcher/handler.ts";
+import { Dispatcher, jobFile, jobWorthy, limitBytes, makeHandler, parseMessage, parseTestMessage, verifySha256, type DispatchMessage } from "../dispatcher/handler.ts";
 import { ACTIVE_JOB_TYPES, JOB_TYPES, canTransition, evidenceDirs, inferObjectId, jobHoursUsed, jobId, jobTypesFor, recordPathForObject, runningCount, sourcesOf, vmMayBeAlive, type JobRecord, type TestSpec } from "../dispatcher/jobs.ts";
 import { REQUIRED_ENV, configFromEnv } from "../dispatcher/main.ts";
 import type { CompareFile, DispatcherDeps, QuotaConsumeRequest, RunInstancesRequest } from "../dispatcher/ports.ts";
@@ -844,5 +844,69 @@ describe("job.json and evidence dirs", () => {
       content_hash: expectedHash,
       witness: witnessObj,
     });
+  });
+
+  it("SEC-06: inferObjectId refuses cross-finding mismatches and ambiguous multi-subject PRs", () => {
+    // Cross-finding attack: touching FND-000001 alongside FND-999999/evidence must NOT attribute to FND-000001 or FND-999999.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/dummy.txt", "findings/FND-999999/evidence/pass.sh"])).toBeUndefined();
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md", "findings/FND-999999/evidence/pass.sh"])).toBeUndefined();
+    // Multiple evidence dirs must fail closed to undefined.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/evidence/a.py", "findings/FND-000002/evidence/b.py"])).toBeUndefined();
+    // No evidence dir at all must fail closed to undefined.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md"])).toBeUndefined();
+    // Single finding with matching evidence succeeds.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000010/finding.md", "findings/FND-000010/evidence/repro.py"])).toBe("FND-000010");
+    // Crosstest: multiple distinct TVS/ADP IDs return undefined; multiple paths for one ID succeed.
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md", "crosstest/vectors/TVS-000001/vectors.jsonl"])).toBe("TVS-000001");
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md", "crosstest/vectors/TVS-000002.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/v.jsonl", "crosstest/adapters/ADP-000002/run.py"])).toBeUndefined();
+    // Proofs: multiple distinct PRF IDs return undefined.
+    expect(inferObjectId("lean-build", ["proofs/registry/PRF-000001.md", "proofs/registry/PRF-000002.md", "proofs/lean/A.lean"])).toBeUndefined();
+    expect(inferObjectId("rocq-build", ["proofs/registry/PRF-000001.md", "proofs/registry/PRF-000002.md", "proofs/rocq/A.v"])).toBeUndefined();
+  });
+
+  it("SEC-06 / T-10: enforces baseRef, contentRepo, and live pr.state before consuming quota or launching VMs", async () => {
+    // jobWorthy enforces configured baseRef and contentRepo.
+    expect(jobWorthy(prEvent(), { baseRef: "main", contentRepo: "shrincsnet/shrincs.review" })).toBe(true);
+    expect(jobWorthy({ ...prEvent(), pr: { ...prEvent().pr!, base_ref: "other" } }, { baseRef: "main" })).toBe(false);
+    expect(jobWorthy({ ...prEvent(), repo: "evil/fork" }, { contentRepo: "shrincsnet/shrincs.review" })).toBe(false);
+
+    // Dispatcher rejects non-main base_ref and foreign repo events.
+    const badBase = setup();
+    expect(await badBase.d.handle({ type: "event", event: { ...prEvent(), pr: { ...prEvent().pr!, base_ref: "dev" } } })).toEqual(["ignored"]);
+    expect(badBase.calls.sent).toEqual([]);
+
+    const badRepo = setup();
+    badRepo.deps.config.contentRepo = "shrincsnet/shrincs.review";
+    expect(await badRepo.d.handle({ type: "event", event: { ...prEvent(), repo: "other/repo" } })).toEqual(["ignored"]);
+    expect(badRepo.calls.sent).toEqual([]);
+
+    // Closed PR during debounce window: no compare, no quota consumption, no VM launch.
+    const closed = setup();
+    closed.deps.github.getPr = async () => ({ state: "closed", head_sha: SHA1, base_ref: "main" });
+    const closedMsg = await arrive(closed.d, closed.calls, prEvent());
+    expect(await closed.d.handle(closedMsg)).toEqual(["pr-not-open"]);
+    expect(closed.calls.quota).toEqual([]);
+    expect(closed.calls.run).toEqual([]);
+
+    // Live head_sha moved: superseded without consuming quota.
+    const moved = setup();
+    moved.deps.github.getPr = async () => ({ state: "open", head_sha: SHA2, base_ref: "main" });
+    const movedMsg = await arrive(moved.d, moved.calls, prEvent());
+    expect(await moved.d.handle(movedMsg)).toEqual(["superseded"]);
+    expect(moved.calls.quota).toEqual([]);
+    expect(moved.calls.run).toEqual([]);
+
+    // Live PR open & matching: launches normally, and requeue refuses if closed afterwards.
+    const live = setup();
+    let prState = "open";
+    live.deps.github.getPr = async () => ({ state: prState, head_sha: SHA1, base_ref: "main" });
+    const liveMsg = await arrive(live.d, live.calls, prEvent());
+    const id = jobId(7, "harness-untrusted", SHA1);
+    expect(await live.d.handle(liveMsg)).toEqual([`launched:${id}`]);
+    await live.jobs.updateItem(id, { state: "FAILED", requeued: true });
+    prState = "closed";
+    expect(await live.d.handle({ type: "requeue", job_id: id, market: "on-demand" })).toEqual(["pr-not-open"]);
+    expect(live.calls.run).toHaveLength(1);
   });
 });

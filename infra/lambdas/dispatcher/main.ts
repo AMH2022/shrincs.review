@@ -67,6 +67,7 @@ export function configFromEnv(env: Record<string, string | undefined>): Dispatch
     tarballMaxBytes: int("TARBALL_MAX_MIB", 1) * 1024 * 1024,
     enabledJobTypes: (env.ENABLED_JOB_TYPES ?? "harness-untrusted").split(",").map((s) => s.trim()).filter(Boolean),
     baseRef: env.BASE_REF ?? "main",
+    contentRepo: env.CONTENT_REPO!,
     capRetrySeconds: env.CAP_RETRY_SECONDS ? int("CAP_RETRY_SECONDS", 1) : 300,
     maxDeferrals: env.MAX_DEFERRALS ? int("MAX_DEFERRALS", 0) : 24,
     testPersonIds: personIds(env.TEST_PERSON_IDS),

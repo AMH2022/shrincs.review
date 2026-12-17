@@ -119,11 +119,14 @@ describe("shrincs-gate", () => {
       }
     });
   });
-  it("marks but never closes when the Task API is unreachable (REQ-564)", () => {
+  it("marks but never closes when the Task API is unreachable (REQ-564) and fails closed on shrincs-gate (SEC-08)", () => {
     const d = evaluateGate(base({ lease: { status: "unreachable", task_kind: "area-review" } }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["lease-unverified"]);
     expect(d.close).toBeNull();
     expect(d.labels.add).toContain("hygiene:lease-unverified");
     expect(d.intake).toBeNull();
+    expect(waitsOnOthers(d.reasons)).toBe(true);
   });
   it("reports lease-unverified without paths.kind when lease lookup is unreachable and task_kind is unknown (issue 3913)", () => {
     const d = evaluateGate(base({ lease: { status: "unreachable" } }), policy);
@@ -221,8 +224,10 @@ describe("shrincs-gate", () => {
     const failed = evaluateGate(pr(old + credit(30000, "low", "2099-01-01")), policy);
     expect(failed.conclusion).toBe("failure");
     expect(failed.reasons).toContain("schema");
-    // Without the base text (not read) the rule is skipped rather than guessed
-    expect(evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy).issues.map((i) => i.rule)).not.toContain("bug-credit.redated");
+    // SEC-08: Without the base text (readBaseFile returned undefined), fail closed instead of silently skipping.
+    const unreadable = evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy);
+    expect(unreadable.conclusion).toBe("failure");
+    expect(unreadable.issues).toContainEqual({ path: "governance/bug-credits.yaml", rule: "bug-credit.base-unreadable" });
   });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
@@ -663,5 +668,26 @@ describe("shrincs-gate: hardened finding scope (pins required, RPC allowlist, no
     }), policy);
     expect(proseBypass.conclusion).toBe("failure");
     expect(proseBypass.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "finding.out-of-scope-generic-node" });
+  });
+
+  it("SEC-08: fails closed when baseContents is missing a modified record or author/lease verification is unavailable", () => {
+    const modifiedMissingBase = evaluateGate(base({
+      pr: { ...base().pr, branch: "t/TASK-000001/7", title: "TASK-000001 lead-research: edit record" },
+      files: [{ path: "graveyard/GRV-000001.md", status: "modified", bytes: 200 }],
+      contents: { "graveyard/GRV-000001.md": "---\nid: GRV-000001\nauthors: [42]\n---\nbody\n" },
+      baseContents: {},
+      lease: { status: "active", lease: "LSE-000007", task_kind: "lead-research" },
+    }), policy);
+    expect(modifiedMissingBase.conclusion).toBe("failure");
+    expect(modifiedMissingBase.issues).toContainEqual({ path: "graveyard/GRV-000001.md", rule: "gate.base-unreadable" });
+
+    const authorUnverified = evaluateGate(base({
+      author: { tier: "T1", open_prs: 1, maintainer: false, unverified: true },
+    }), policy);
+    expect(authorUnverified.conclusion).toBe("failure");
+    expect(authorUnverified.reasons).toEqual(["author-unverified"]);
+    expect(authorUnverified.close).toBeNull();
+    expect(waitsOnOthers(authorUnverified.reasons)).toBe(true);
+    expect(authorUnverified.labels.add).toContain("hygiene:author-unverified");
   });
 });
