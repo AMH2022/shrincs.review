@@ -1086,7 +1086,9 @@ describe("Train.cycle (ADR 5098)", () => {
         g(mirrorDir, "update-ref", "refs/pull/991/head", base);
         g(mirrorDir, "update-ref", "refs/pull/992/merge", base);
         g(mirrorDir, "update-ref", "refs/shrincs-train/batch-orphaned", base);
-        g(mirrorDir, "update-ref", "refs/pull/2/head", heads.get(2)!);
+        // Only the batched PR's head is fetched, so PR 2's head object is not in the mirror yet: fetch its ref.
+        g(mirrorDir, "fetch", "-q", remote, "+refs/pull/2/head:refs/pull/2/head");
+        expect(g(mirrorDir, "rev-parse", "refs/pull/2/head")).toBe(heads.get(2)!);
         // Next cycle runs with PR 2 still open (and PR 1 still in st.pushed, <10s old) -> prunes 991, 992, scratch.
         open = [pull(2)];
         yield* t.cycle();
