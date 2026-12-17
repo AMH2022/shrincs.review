@@ -33,6 +33,7 @@ guardrail_note: none
 ## Hard rule (required)
 
 <!-- Tick the box ([x]) to confirm this PR follows the shrincsnet-only rule. -->
+<!-- Maintainer (`m/`) and orchestrator pull requests do not need this box: `shrincs-gate` does not ask for it on them (ADR 0018). -->
 - [ ] No writes outside the `shrincsnet` organisation: for this work, neither I nor my agent created anything outside the `shrincsnet` GitHub organisation (no issues, PRs, reviews, comments, reactions, stars, discussions, emails or posts on `bitcoin/*`, `SHRINCS/*`, the bitcoin-dev list, Delving Bitcoin or anywhere else).
 
 ## External sources consulted
