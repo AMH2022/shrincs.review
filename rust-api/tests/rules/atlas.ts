@@ -68,6 +68,54 @@ const policy = K.loadPolicy(ROOT) as any;
 const METHOD_KINDS = [...K.TASK_KINDS, "other"];
 const sorted = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)));
 write({ policy });
+// Deterministic 1-hop curated-neighbor lease context parity case (exercises SPC/COD/CON/IMP/PRF/PIN neighbors + 6-node cap).
+{
+  const detRepo: any = {
+    root: "/none",
+    baselineCurrent: "R1",
+    governance: { maintainers: [], badges: [], exceptions: [], conflicts: [], implementers: [] },
+    people: [],
+    campaigns: [],
+    pins: [
+      file("baseline/PIN-R1-bip.md", { id: "PIN-R1-bip", type: "baseline-pin", key: "bip", baseline: "R1", title: "BIP pin", summary: "BIP", repo: "o/r", commit: "a".repeat(40), date_pinned: "2026-12-01" }),
+    ],
+    nodes: [
+      file("graph/SPC-fxmss.md", { id: "SPC-fxmss", type: "spec-section", title: "FXMSS", summary: "FXMSS spec", baseline: "R1", pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md" }], links: [{ type: "depends-on", target: "SPC-wots" }, { type: "about", target: "CON-xmss-state" }], authors: [1], created: "2026-12-01" }),
+      file("graph/SPC-wots.md", { id: "SPC-wots", type: "spec-section", title: "WOTS", summary: "WOTS spec", baseline: "R1", links: [{ type: "depends-on", target: "SPC-two-hop" }], authors: [1], created: "2026-12-01" }),
+      file("graph/SPC-two-hop.md", { id: "SPC-two-hop", type: "spec-section", title: "Two hop", summary: "Two hop", baseline: "R1", authors: [1], created: "2026-12-01" }),
+      file("graph/CON-xmss-state.md", { id: "CON-xmss-state", type: "concept", title: "XMSS state", summary: "State concept", baseline: "R1", authors: [1], created: "2026-12-01" }),
+      file("graph/COD-fxmss-sign.md", { id: "COD-fxmss-sign", type: "code-location", title: "FXMSS sign", summary: "Code", baseline: "R1", links: [{ type: "about", target: "SPC-fxmss" }], authors: [1], created: "2026-12-01" }),
+      file("graph/IMP-fxmss-ref.md", { id: "IMP-fxmss-ref", type: "implementation", title: "FXMSS ref", summary: "Impl", baseline: "R1", links: [{ type: "about", target: "SPC-fxmss" }], authors: [1], created: "2026-12-01" }),
+      file("graph/PRF-fxmss-bound.md", { id: "PRF-fxmss-bound", type: "proof", title: "FXMSS proof", summary: "Proof", baseline: "R1", targets: ["SPC-fxmss"], authors: [1], created: "2026-12-01" }),
+    ],
+    tasks: [],
+    findings: [],
+    graveyard: [],
+    leads: [],
+    coverage: [],
+    reviews: [],
+    decisions: [],
+  };
+  const a = K.buildKnowledgeAtlas(detRepo, { policy });
+  const m = (x: Map<string, unknown>) => [...x];
+  const leases = [
+    { taskId: "TASK-900001", targets: ["SPC-fxmss"], pins: ["PIN-R1-bip"], subject: null, siteOrigin: "https://x" },
+    { taskId: "TASK-900002", targets: ["SPC-wots", "CON-xmss-state"], pins: [], subject: "SPC-fxmss#sec", siteOrigin: "https://x" },
+  ];
+  const detLease = K.buildLeaseKnowledgeContext(a, leases[0]!, "b0unda4z") as { total_graph_nodes: number; graph_nodes: { id: string }[] };
+  if (detLease.total_graph_nodes !== 7 || detLease.graph_nodes.map((g) => g.id).join(",") !== "SPC-fxmss,COD-fxmss-sign,CON-xmss-state,IMP-fxmss-ref,PIN-R1-bip,PRF-fxmss-bound") {
+    throw new Error(`unexpected deterministic lease graph_nodes: ${JSON.stringify(detLease)}`);
+  }
+  write({
+    n: 0, repo: detRepo, computeAllShas: false, perDigest: 40, limits: [10, 60], leases, webs: [], trees: [], reservations: {}, tasksOf: {}, synthetic: [],
+    expect: {
+      strata: a.strata, records: m(a.records).map(([id, x]) => [id, sorted(x as object)]), curated: [...a.curatedNodeIds], neighbors: m(a.curatedNeighbors), topics: m(a.topics), by_target: m(a.topicsByTarget), fresh: m(a.webFreshness), out: m(a.edgesOut), in: m(a.edgesIn), current: [...a.topics.values()].map((t: any) => K.isCurrentTopic(t, a)),
+      previews: [...a.records.values()].map((x: any) => K.researchSourcePreview(a, x, "b0unda4z")), companies: ["claude", "Opus", "gpt-6", "codex", "o1-mini", "foo-o4", "fooo4", "gemini", "antigravity", "deepseek-v4", "grok", "muse", "glm-5", "z.ai", "qoder", "k3.1", "ergo", "minimax", "nvidia/nemotron", "hy4", "mistral", " ", "İ", "other"].map((m) => K.normalizeModelCompany(m)), methods: [],
+      shards: K.planDigestShards(a), reserved: K.planDigestShards(a, new Map()), leases: leases.map((l) => K.buildLeaseKnowledgeContext(a, l, "b0unda4z")), no_atlas: leases.map((l) => K.buildLeaseKnowledgeContext(null, l, "b0unda4z")),
+      webs: [], webs_live: [], synthetic: [], trees: [],
+    },
+  });
+}
 for (let n = 0; n < COUNT; n++) {
   const repo = JSON.parse(JSON.stringify(makeRepo()));
   const given = rnd() < 0.5;

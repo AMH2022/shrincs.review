@@ -833,4 +833,65 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
     expect(bounded.totals.truncated).toBe(true);
     expect(bounded.context_budget.narrow_if_truncated).toMatch(/max_findings/);
   });
+
+  it("populates 1-hop curated graph_nodes from atlas.curatedNeighbors with deterministic order and 6-node cap", () => {
+    const repo = minimalRepo({
+      nodes: [
+        spcRec("fxmss", {
+          id: "SPC-fxmss",
+          baseline: "R1",
+          pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: BLOB, lines: "1-30" }],
+          links: [
+            { type: "depends-on", target: "SPC-wots" },
+            { type: "about", target: "CON-xmss-state" },
+          ],
+        }),
+        spcRec("wots", {
+          id: "SPC-wots",
+          baseline: "R1",
+          pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: BLOB, lines: "31-60" }],
+          links: [{ type: "depends-on", target: "SPC-two-hop" }],
+        }),
+        spcRec("two-hop", { id: "SPC-two-hop", baseline: "R1" }),
+        rec("graph/concepts/CON-xmss-state.md", common("CON-xmss-state", "concept", { baseline: "R1" }) as never),
+        rec("graph/code/COD-fxmss-sign.md", common("COD-fxmss-sign", "code-location", {
+          baseline: "R1",
+          links: [{ type: "about", target: "SPC-fxmss" }],
+        }) as never),
+        rec("graph/implementations/IMP-fxmss-ref.md", common("IMP-fxmss-ref", "implementation", {
+          baseline: "R1",
+          links: [{ type: "about", target: "SPC-fxmss" }],
+        }) as never),
+        rec("proofs/registry/PRF-fxmss-bound.md", common("PRF-fxmss-bound", "proof", {
+          baseline: "R1",
+          targets: ["SPC-fxmss"],
+        }) as never),
+      ],
+    });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+    const kctx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-900001",
+      targets: ["SPC-fxmss"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND") as {
+      availability: string;
+      total_graph_nodes: number;
+      graph_nodes: { id: string; kind: string }[];
+    };
+
+    // Target itself first, then sorted 1-hop curatedNeighbors (excluding 2-hop SPC-two-hop), capped at 6.
+    // All 7 unique nodes: SPC-fxmss + [COD-fxmss-sign, CON-xmss-state, IMP-fxmss-ref, PIN-R1-bip, PRF-fxmss-bound, SPC-wots].
+    expect(kctx.total_graph_nodes).toBe(7);
+    expect(kctx.availability).toBe("partial");
+    expect(kctx.graph_nodes.map((n) => n.id)).toEqual([
+      "SPC-fxmss",
+      "COD-fxmss-sign",
+      "CON-xmss-state",
+      "IMP-fxmss-ref",
+      "PIN-R1-bip",
+      "PRF-fxmss-bound",
+    ]);
+    expect(kctx.graph_nodes.map((n) => n.id)).not.toContain("SPC-two-hop");
+  });
 });

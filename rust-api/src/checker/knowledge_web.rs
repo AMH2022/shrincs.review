@@ -1338,8 +1338,7 @@ pub fn build_lease_knowledge_context(ctx: &Ctx, atlas: Option<&KnowledgeAtlas>, 
     // 1-hop curated Knowledge Graph neighborhood (`SPC-*`, `COD-*`, `CON-*`, `IMP-*`, `PRF-*`) for the task's targets.
     let mut graph: IndexSet<&str> = targets.iter().copied().collect();
     for t in &targets {
-        graph.extend(atlas.edges_out.get(*t).into_iter().flatten().map(|e| e.to.as_str()));
-        graph.extend(atlas.edges_in.get(*t).into_iter().flatten().map(|e| e.from.as_str()));
+        graph.extend(atlas.curated_neighbors.get(*t).into_iter().flatten().map(String::as_str));
     }
     graph.retain(|id| atlas.curated_node_ids.contains(*id));
     let graph_nodes: Vec<Value> = graph.iter().take(6).filter_map(|id| atlas.records.get(*id))

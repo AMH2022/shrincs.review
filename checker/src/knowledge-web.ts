@@ -2703,8 +2703,9 @@ export function buildLeaseKnowledgeContext(
   // 1-hop curated Knowledge Graph neighborhood (`SPC-*`, `COD-*`, `CON-*`, `IMP-*`, `PRF-*`) for the task's targets.
   const graphNodeIds = new Set(lookupTargets.filter((t) => atlas.curatedNodeIds.has(t)));
   for (const t of lookupTargets) {
-    for (const e of atlas.edgesOut.get(t) ?? []) if (atlas.curatedNodeIds.has(e.to)) graphNodeIds.add(e.to);
-    for (const e of atlas.edgesIn.get(t) ?? []) if (atlas.curatedNodeIds.has(e.from)) graphNodeIds.add(e.from);
+    for (const nb of atlas.curatedNeighbors.get(t) ?? []) {
+      if (atlas.curatedNodeIds.has(nb)) graphNodeIds.add(nb);
+    }
   }
   const graphNodes = [...graphNodeIds].slice(0, 6).flatMap((nid) => {
     const n = atlas.records.get(nid);

@@ -278,4 +278,102 @@ describe("validate-cache", () => {
     expect(out.written).toHaveLength(1);
     expect(out.used).toEqual(out.written);
   });
+
+  it("populates FindingBundle.evidence identically to loadRepo and validates evidence_path & witness.json", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-ev-"));
+    const outsideDir = mkdtempSync(join(tmpdir(), "vcache-outside-"));
+    dirs.push(cacheDir, outsideDir);
+    const { root, write } = makeCheckout();
+
+    const evDir = join(root, "findings/FND-000001/evidence");
+    mkdirSync(join(evDir, "sub"), { recursive: true });
+    writeFileSync(join(evDir, "repro.py"), "print('ok')\n");
+    writeFileSync(join(evDir, "sub/trace.txt"), "trace\n");
+    // Contained symlink inside evidence/ should be included; escaping symlink should be ignored (matches loadRepo).
+    const internalTarget = join(root, "tmp-contained-evidence.txt");
+    writeFileSync(internalTarget, "contained\n");
+    symlinkSync(internalTarget, join(evDir, "a-link.txt"));
+    const externalTarget = join(outsideDir, "secret.txt");
+    writeFileSync(externalTarget, "outside\n");
+    symlinkSync(externalTarget, join(evDir, "escape.txt"));
+
+    const validWitness = JSON.stringify({
+      schema: "shrincs-witness/1",
+      kind: "python",
+      entry: "repro.py",
+      pins: [pinRec().data.id],
+      expected_exit: 0,
+      timeout_sec: 10,
+    });
+    writeFileSync(join(evDir, "witness.json"), validWitness);
+
+    // Finding with valid evidence_receipts[].evidence_path pointing into findings/FND-000001/evidence/
+    write(
+      "findings/FND-000001/finding.md",
+      findingData("FND-000001", {
+        evidence_receipts: [
+          {
+            method: "runner",
+            claim: "Reproducer script demonstrates issue",
+            pin_index: 0,
+            result: "supports",
+            limitations: "Single boundary vector",
+            evidence_path: "findings/FND-000001/evidence/repro.py",
+          },
+          {
+            method: "runner",
+            claim: "Trace output confirms state transition",
+            pin_index: 0,
+            result: "supports",
+            limitations: "Local run",
+            evidence_path: "findings/FND-000001/evidence/sub/trace.txt",
+          },
+        ],
+      }),
+      "Finding body.\n",
+    );
+
+    const refRepo = loadRepo(root);
+    const expectedEvidence = refRepo.findings[0]!.evidence;
+    expect(expectedEvidence).toEqual([
+      "findings/FND-000001/evidence/a-link.txt",
+      "findings/FND-000001/evidence/repro.py",
+      "findings/FND-000001/evidence/sub/trace.txt",
+      "findings/FND-000001/evidence/witness.json",
+    ]);
+
+    const policy = loadPolicy(root);
+    const expectedIssues = runReference(root);
+    expect(expectedIssues.filter((i) => i.rule === "receipt.missing-file" || i.rule.startsWith("witness."))).toEqual([]);
+
+    // Cold run + warm L1 run must both match loadRepo().findings[0].evidence and issues identically.
+    for (let pass = 0; pass < 2; pass++) {
+      const issues: Issue[] = [];
+      const res = await loadValidatedRepoAsync(root, policy, issues, { env: { SHRINCS_VALIDATE_CACHE_DIR: cacheDir } });
+      issues.push(...validateContent(res.repo, policy, { prechecked: res.prechecked, pinIssuesByPath: res.pinIssuesByPath }));
+      expect(res.repo.findings[0]!.evidence).toEqual(expectedEvidence);
+      expect(issues).toEqual(expectedIssues);
+    }
+
+    // Invalid witness.json must NOT be silently bypassed on cached/async runs.
+    writeFileSync(join(evDir, "witness.json"), JSON.stringify({
+      schema: "shrincs-witness/1",
+      kind: "python",
+      entry: "missing.py",
+      pins: [pinRec().data.id],
+      expected_exit: 0,
+      timeout_sec: 10,
+    }));
+    const refBadWitness = runReference(root);
+    expect(refBadWitness.map((i) => i.rule)).toContain("witness.entry-missing");
+    const cachedBadWitness = await runCached(root, cacheDir);
+    expect(cachedBadWitness.issues).toEqual(refBadWitness);
+
+    // Removing a referenced evidence file on a warm cache run must immediately report receipt.missing-file.
+    rmSync(join(evDir, "sub/trace.txt"));
+    const refMissing = runReference(root);
+    expect(refMissing.map((i) => i.rule)).toContain("receipt.missing-file");
+    const cachedMissing = await runCached(root, cacheDir);
+    expect(cachedMissing.issues).toEqual(refMissing);
+  });
 });
