@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { MirrorsConfig } from "../../../checker/src/mirrors.ts";
+import { createGitHubMirrorAdapter } from "../src/runtime.ts";
 import { loadMirrorSyncStatus, persistMirrorSyncState, type DdbAttributeValue, type DdbStateClient } from "../src/state.ts";
-import { runMirrorSyncCycle, type MirrorGitHubAdapter } from "../src/sync.ts";
+import {
+  extractMirrorProposalSlug,
+  isCuratedMirrorIssue,
+  runMirrorSyncCycle,
+  type ExistingMirrorIssue,
+  type MirrorGitHubAdapter,
+} from "../src/sync.ts";
 
 const CFG: MirrorsConfig = {
   version: 1,
@@ -369,5 +376,239 @@ describe("mirror-worker clean sync & F5/jargon-gated publisher", () => {
     });
     expect(loaded.recentRuns).toHaveLength(1);
     expect(loaded.recentRuns[0]!.trigger).toBe("eventbridge.6h");
+  });
+
+  it("detects curated proposals via shrincs-proposal-slug, type: design-decision label, or multiple finding IDs", () => {
+    expect(extractMirrorProposalSlug("body\n<!-- shrincs-proposal-slug: decision/empty-store -->")).toBe("decision/empty-store");
+    expect(isCuratedMirrorIssue({ body: "<!-- shrincs-proposal-slug: decision/foo -->\n<!-- shrincs-finding-id: FND-000001 -->" })).toBe(true);
+    expect(isCuratedMirrorIssue({ body: "<!-- shrincs-finding-id: FND-000001 -->", labels: ["severity: low", "type: design-decision"] })).toBe(true);
+    expect(isCuratedMirrorIssue({ body: "<!-- shrincs-finding-ids: FND-000001, FND-000002 -->" })).toBe(true);
+    expect(isCuratedMirrorIssue({ body: "<!-- shrincs-finding-id: FND-000001 -->", labels: ["severity: low", "type: bug"] })).toBe(false);
+  });
+
+  it("protects curated Decision Issues and curated Draft PRs from single-finding overwrite and premature closure", async () => {
+    const closed: Array<{ number: number; comment: string }> = [];
+    const updated: Array<{ number: number; title: string; body: string }> = [];
+    const reopened: Array<{ number: number }> = [];
+    const apiEvents: Array<{ finding_id: string; state: string; github_number: number }> = [];
+
+    const multiDecision: ExistingMirrorIssue = {
+      number: 17,
+      url: "https://github.com/shrincsnet/review-libshrincs/issues/17",
+      kind: "issue",
+      state: "open",
+      title: "Decide fallback policy for malformed headers",
+      body: [
+        "**Should malformed headers fail closed or return None?**",
+        "",
+        "<!-- shrincs-finding-ids: FND-070001, FND-070002 -->",
+        "<!-- shrincs-finding-id: FND-070001 -->",
+        "<!-- shrincs-proposal-slug: decision/header-policy -->",
+      ].join("\n"),
+      labels: ["severity: high", "type: design-decision"],
+    };
+
+    const allDroppedDecision: ExistingMirrorIssue = {
+      number: 18,
+      url: "https://github.com/shrincsnet/review-libshrincs/issues/18",
+      kind: "issue",
+      state: "open",
+      title: "Retired grouped decision",
+      body: [
+        "**Retired question**",
+        "",
+        "<!-- shrincs-finding-ids: FND-070010, FND-070011 -->",
+        "<!-- shrincs-proposal-slug: decision/retired-group -->",
+      ].join("\n"),
+      labels: ["severity: low", "type: design-decision"],
+    };
+
+    const singleSlugDecision: ExistingMirrorIssue = {
+      number: 19,
+      url: "https://github.com/shrincsnet/review-libshrincs/issues/19",
+      kind: "issue",
+      state: "open",
+      title: "Single-finding curated decision",
+      body: "<!-- shrincs-finding-id: FND-070003 -->\n<!-- shrincs-proposal-slug: decision/single-choice -->",
+      labels: ["severity: medium", "type: design-decision"],
+    };
+
+    const curatedDraftPr: ExistingMirrorIssue = {
+      number: 20,
+      url: "https://github.com/shrincsnet/review-libshrincs/pull/20",
+      kind: "draft-pr",
+      state: "open",
+      title: "Validate key length",
+      body: "<!-- shrincs-finding-ids: FND-070004, FND-070005 -->\n<!-- shrincs-proposal-slug: proposal/key-len -->",
+      labels: ["severity: medium", "proposal: code-fix"],
+    };
+
+    const github: MirrorGitHubAdapter = {
+      syncCleanBaseBranch: async ({ targetCommit }) => ({ syncedCommit: targetCommit, updated: false }),
+      ensureLabels: async () => {},
+      ensureWelcomeIssue: async () => ({ number: 1, created: false }),
+      listPublishedFindingIds: async () =>
+        new Map<string, ExistingMirrorIssue>([
+          ["FND-070001", multiDecision],
+          ["FND-070002", multiDecision],
+          ["FND-070010", allDroppedDecision],
+          ["FND-070011", allDroppedDecision],
+          ["FND-070003", singleSlugDecision],
+          ["FND-070004", curatedDraftPr],
+          ["FND-070005", curatedDraftPr],
+        ]),
+      openIssue: async () => {
+        throw new Error("should not open single-finding issues in curated mode");
+      },
+      openPullRequest: async () => {
+        throw new Error("unexpected PR");
+      },
+      updateIssue: async (_repo, number, title, body) => {
+        updated.push({ number, title, body });
+      },
+      closeIssue: async (_repo, number, comment) => {
+        closed.push({ number, comment });
+      },
+      reopenIssue: async (_repo, number) => {
+        reopened.push({ number });
+      },
+    };
+
+    const res = await runMirrorSyncCycle(
+      {
+        config: {
+          ...CFG,
+          mirrors: [{ ...CFG.mirrors[0]!, publish_mode: "curated" }],
+        },
+        pinsByKey: new Map([
+          [
+            "libshrincs",
+            {
+              pinKey: "libshrincs",
+              sourceRepo: "SHRINCS/libshrincs",
+              branch: "main",
+              commit: "e33b4a62a686330f68b043e1c75ff70deeb8db71",
+            },
+          ],
+        ]),
+        // FND-070001 is still eligible while FND-070002 is NOT -> #17 must stay open & un-overwritten.
+        // FND-070010 and FND-070011 are BOTH ineligible -> #18 must be closed exactly once.
+        // FND-070003 is eligible -> #19 (single-finding curated decision) must NOT be overwritten.
+        // FND-070004 is eligible, FND-070005 is not -> #20 (curated Draft PR) must stay untouched.
+        acceptedFindings: [
+          {
+            findingId: "FND-070001",
+            pinKey: "libshrincs",
+            title: "Header fallback 1",
+            severity: "high",
+            findingType: "ambiguity",
+            summary: "Still eligible.",
+            supportingReviews: 2,
+          },
+          {
+            findingId: "FND-070003",
+            pinKey: "libshrincs",
+            title: "Single curated decision finding",
+            severity: "medium",
+            findingType: "ambiguity",
+            summary: "Still eligible.",
+            supportingReviews: 2,
+          },
+          {
+            findingId: "FND-070004",
+            pinKey: "libshrincs",
+            title: "Draft PR finding 1",
+            severity: "medium",
+            findingType: "impl-bug",
+            summary: "Still eligible.",
+            supportingReviews: 2,
+          },
+        ],
+        siteOrigin: "https://shrincs.review",
+        apiBase: "http://10.42.1.10:8080",
+        internalHmacSecret: "test-secret",
+        reconcile: true,
+      },
+      {
+        github,
+        fetch: (async (_url, init) => {
+          apiEvents.push(JSON.parse(String(init?.body ?? "{}")));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+
+    // Zero curated issues/PRs overwritten in Step B.
+    expect(updated).toEqual([]);
+    expect(reopened).toEqual([]);
+    // #17 stayed open because FND-070001 is still eligible; #18 closed ONCE because both FND-070010 & FND-070011 dropped.
+    expect(closed).toHaveLength(1);
+    expect(closed[0]!.number).toBe(18);
+    expect(closed[0]!.comment).toContain("FND-070010");
+    expect(closed[0]!.comment).toContain("FND-070011");
+    // Both constituent findings of #18 reported as closed to Task API.
+    expect(apiEvents.map((e) => `${e.finding_id}:${e.github_number}:${e.state}`).sort()).toEqual([
+      "FND-070010:18:closed",
+      "FND-070011:18:closed",
+    ]);
+    expect(res.reconciledUpdated).toEqual([]);
+    expect(res.reconciledClosed.map((c) => c.findingId).sort()).toEqual(["FND-070010", "FND-070011"]);
+  });
+
+  it("createGitHubMirrorAdapter.listPublishedFindingIds tags curated issues/PRs with findingIds, proposalSlug, and draft-pr kind", async () => {
+    const adapter = createGitHubMirrorAdapter({
+      getToken: async () => "ghs_test",
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify([
+            {
+              number: 10,
+              title: "Legacy single issue",
+              state: "open",
+              html_url: "https://github.com/shrincsnet/review-libshrincs/issues/10",
+              body: "<!-- shrincs-finding-id: FND-080001 -->",
+              labels: [{ name: "type: bug" }],
+            },
+            {
+              number: 11,
+              title: "Curated Decision Issue",
+              state: "open",
+              html_url: "https://github.com/shrincsnet/review-libshrincs/issues/11",
+              body: "<!-- shrincs-finding-ids: FND-080001, FND-080002 -->\n<!-- shrincs-proposal-slug: decision/group-a -->",
+              labels: [{ name: "type: design-decision" }],
+            },
+            {
+              number: 12,
+              title: "Curated Draft PR",
+              state: "open",
+              html_url: "https://github.com/shrincsnet/review-libshrincs/pull/12",
+              body: "<!-- shrincs-finding-ids: FND-080003, FND-080004 -->\n<!-- shrincs-proposal-slug: proposal/fix-b -->",
+              labels: [{ name: "proposal: code-fix" }],
+              pull_request: { url: "https://api.github.com/repos/shrincsnet/review-libshrincs/pulls/12" },
+              draft: true,
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as typeof fetch,
+    });
+
+    const map = await adapter.listPublishedFindingIds("shrincsnet/review-libshrincs");
+    // Curated Decision Issue #11 wins over legacy single issue #10 for FND-080001.
+    expect(map.get("FND-080001")).toMatchObject({
+      number: 11,
+      kind: "issue",
+      curated: true,
+      proposalSlug: "decision/group-a",
+      findingIds: ["FND-080001", "FND-080002"],
+    });
+    expect(map.get("FND-080002")?.number).toBe(11);
+    expect(map.get("FND-080003")).toMatchObject({
+      number: 12,
+      kind: "draft-pr",
+      curated: true,
+      proposalSlug: "proposal/fix-b",
+      findingIds: ["FND-080003", "FND-080004"],
+    });
+    expect(map.get("FND-080004")?.number).toBe(12);
   });
 });

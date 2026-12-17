@@ -8,10 +8,10 @@
  * - Normalizes issue/PR label, comment, review, and close/merge payloads into `MirrorFeedbackQueueMessage` for SQS.
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { extractMirrorFindingIds } from "../../../checker/src/mirror-docs.ts";
 import { assertOrgRepo } from "../lib/github.ts";
 
 export const MAX_MIRROR_WEBHOOK_BYTES = 1_048_576;
-const FINDING_MARKER_RE = /<!--\s*shrincs-finding-id:\s*(FND-\d{6,})\s*-->/i;
 
 export interface MirrorFeedbackQueueMessage {
   delivery_id: string;
@@ -20,6 +20,8 @@ export interface MirrorFeedbackQueueMessage {
   mirror_repo: string;
   github_number: number;
   finding_id: string | null;
+  /** All constituent `FND-*` IDs declared on the mirror issue/PR body (for multi-finding curated issues/PRs). */
+  finding_ids?: string[];
   actor_github_id: number;
   actor_login: string;
   labels: string[];
@@ -59,10 +61,13 @@ export function verifyGitHubSignature(secret: string, rawBody: string, headerVal
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+export function extractFindingIdsFromBody(body: string | null | undefined): string[] {
+  if (!body) return [];
+  return extractMirrorFindingIds(body);
+}
+
 export function extractFindingIdFromBody(body: string | null | undefined): string | null {
-  if (!body) return null;
-  const m = FINDING_MARKER_RE.exec(body);
-  return m ? m[1]!.toUpperCase() : null;
+  return extractFindingIdsFromBody(body)[0] ?? null;
 }
 
 function header(headers: Record<string, string | undefined>, name: string): string | undefined {
@@ -142,7 +147,8 @@ export async function handleMirrorWebhook(
   const commentObj = (payload.comment ?? payload.review) as { body?: unknown; state?: unknown } | undefined;
   const bodyText = typeof commentObj?.body === "string" ? commentObj.body : "";
   const reviewState = typeof commentObj?.state === "string" ? commentObj.state : null;
-  const findingId = extractFindingIdFromBody(typeof issueOrPr?.body === "string" ? issueOrPr.body : null);
+  const findingIds = extractFindingIdsFromBody(typeof issueOrPr?.body === "string" ? issueOrPr.body : null);
+  const findingId = findingIds[0] ?? null;
 
   const msg: MirrorFeedbackQueueMessage = {
     delivery_id: deliveryId,
@@ -151,6 +157,7 @@ export async function handleMirrorWebhook(
     mirror_repo: repoFull,
     github_number: githubNumber,
     finding_id: findingId,
+    finding_ids: findingIds,
     actor_github_id: actorId,
     actor_login: actorLogin,
     labels,
@@ -161,5 +168,5 @@ export async function handleMirrorWebhook(
   };
 
   await deps.enqueue(msg);
-  return { statusCode: 200, body: JSON.stringify({ ok: true, queued: deliveryId }) };
+  return { statusCode: 200, body: JSON.stringify({ ok: true, queued: deliveryId, finding_ids: findingIds }) };
 }

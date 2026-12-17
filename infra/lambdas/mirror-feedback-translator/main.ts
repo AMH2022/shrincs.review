@@ -4,7 +4,7 @@ import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { makeLogger, readEnv } from "../lib/env.ts";
 import { GitHubClient, assertOrgRepo } from "../lib/github.ts";
 import { StaticTokenSource } from "../lib/broker-client.ts";
-import type { MirrorFeedbackQueueMessage } from "../mirror-webhook/core.ts";
+import { extractFindingIdsFromBody, type MirrorFeedbackQueueMessage } from "../mirror-webhook/core.ts";
 import { translateMirrorFeedback } from "./core.ts";
 
 export const REQUIRED_ENV = [
@@ -57,6 +57,19 @@ export async function handler(event: SqsEvent) {
         },
         {
           fetch,
+          lookupFindingIds: async (mirrorRepo, githubNumber) => {
+            try {
+              const tok = await mintRepoToken(cfg.BROKER_FUNCTION_NAME, mirrorRepo);
+              const gh = new GitHubClient({ tokens: new StaticTokenSource(tok), repo: mirrorRepo, budget: 4, maxWaitMs: 5_000 });
+              const issue = await gh.request<{ body?: string | null }>(
+                "GET",
+                `/repos/${mirrorRepo}/issues/${githubNumber}`,
+              );
+              return extractFindingIdsFromBody(issue.data?.body ?? null);
+            } catch {
+              return [];
+            }
+          },
           lookupRepoPermission: async (mirrorRepo, login) => {
             try {
               const tok = await mintRepoToken(cfg.BROKER_FUNCTION_NAME, mirrorRepo);

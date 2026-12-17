@@ -23,11 +23,13 @@ import {
   type MirrorsConfig,
   type PinFrontMatter,
 } from "../../../checker/src/index.ts";
-import type {
-  AcceptedFindingForMirror,
-  ExistingMirrorIssue,
-  MirrorGitHubAdapter,
-  SyncTargetPin,
+import {
+  extractMirrorProposalSlug,
+  isCuratedMirrorIssue,
+  type AcceptedFindingForMirror,
+  type ExistingMirrorIssue,
+  type MirrorGitHubAdapter,
+  type SyncTargetPin,
 } from "./sync.ts";
 
 const SEV_ORDER: Record<string, number> = {
@@ -311,6 +313,7 @@ export function createGitHubMirrorAdapter(opts: GitHubRestAdapterOptions): Mirro
       body?: string;
       labels?: Array<{ name?: string } | string>;
       pull_request?: unknown;
+      draft?: boolean;
       closed_by?: { login?: string } | null;
     }>
   > {
@@ -322,6 +325,7 @@ export function createGitHubMirrorAdapter(opts: GitHubRestAdapterOptions): Mirro
       body?: string;
       labels?: Array<{ name?: string } | string>;
       pull_request?: unknown;
+      draft?: boolean;
       closed_by?: { login?: string } | null;
     }> = [];
     for (let page = 1; page <= 50; page++) {
@@ -409,13 +413,15 @@ export function createGitHubMirrorAdapter(opts: GitHubRestAdapterOptions): Mirro
         const labels = (i.labels ?? [])
           .map((l) => (typeof l === "string" ? l : l.name ?? ""))
           .filter(Boolean);
-        const kind: "issue" | "fix-pr" = i.pull_request ? "fix-pr" : "issue";
+        const kind: "issue" | "draft-pr" | "fix-pr" = i.pull_request ? (i.draft ? "draft-pr" : "fix-pr") : "issue";
+        const proposalSlug = extractMirrorProposalSlug(body) ?? undefined;
+        const curated = isCuratedMirrorIssue({ body, labels, findingIds: foundIds, proposalSlug });
         for (const fid of foundIds) {
           const prev = map.get(fid);
-          // Prefer an open PR over an open issue, and an open item over a closed item.
+          // Prefer an open item over a closed item, a PR over an issue, and a curated item over a single-finding issue.
           if (prev) {
-            const prevRank = (prev.state === "open" ? 2 : 0) + (prev.kind !== "issue" ? 1 : 0);
-            const curRank = (i.state === "open" ? 2 : 0) + (kind !== "issue" ? 1 : 0);
+            const prevRank = (prev.state === "open" ? 4 : 0) + (prev.kind !== "issue" ? 2 : 0) + (prev.curated ? 1 : 0);
+            const curRank = (i.state === "open" ? 4 : 0) + (kind !== "issue" ? 2 : 0) + (curated ? 1 : 0);
             if (prevRank >= curRank) continue;
           }
           map.set(fid, {
@@ -427,6 +433,9 @@ export function createGitHubMirrorAdapter(opts: GitHubRestAdapterOptions): Mirro
             body,
             labels,
             closedByBot: i.state === "closed" && /shrincs-mirror-bot/i.test(i.closed_by?.login ?? ""),
+            findingIds: foundIds,
+            curated,
+            ...(proposalSlug ? { proposalSlug } : {}),
           });
         }
       }

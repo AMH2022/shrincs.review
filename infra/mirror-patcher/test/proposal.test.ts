@@ -312,7 +312,10 @@ describe("mirror-patcher curated proposal pipeline", () => {
       expect(isDocsOnlyDiff([])).toBe(false);
 
       const cacheDir = join(repoDir, ".test-cache");
-      const env = buildZeroSecretSandboxEnv({ cacheDir });
+      const testHome = join(repoDir, ".test-home");
+      const env = buildZeroSecretSandboxEnv({ cacheDir, homeDir: testHome });
+      expect(env.HOME).toBe(testHome);
+      expect(env.HOME).not.toBe(process.env.HOME);
       expect(env.CARGO_TARGET_DIR).toBe(join(cacheDir, "cargo-target"));
       expect(env.CCACHE_DIR).toBe(join(cacheDir, "ccache"));
       expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();

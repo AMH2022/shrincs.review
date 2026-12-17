@@ -16,6 +16,7 @@
 import { signInternal } from "../../../checker/src/internal-hmac.ts";
 import {
   MIRROR_LABELS,
+  extractMirrorFindingIds,
   isManagedTaxonomyLabel,
   lintMirrorText,
   mirrorLabelsForFinding,
@@ -68,6 +69,53 @@ export interface ExistingMirrorIssue {
   body?: string;
   labels?: string[];
   closedByBot?: boolean;
+  /** All constituent `FND-*` IDs declared on this mirror issue/PR. */
+  findingIds?: string[];
+  /** True when this issue/PR is a curated proposal (Decision Issue or curated Draft PR). */
+  curated?: boolean;
+  /** Optional proposal slug parsed from `<!-- shrincs-proposal-slug: ... -->`. */
+  proposalSlug?: string;
+}
+
+const PROPOSAL_SLUG_RE = /<!--\s*shrincs-proposal-slug:\s*([^\s>]+)\s*-->/i;
+
+/** Extract the curated proposal slug from `<!-- shrincs-proposal-slug: ... -->`, if present. */
+export function extractMirrorProposalSlug(body: string | null | undefined): string | null {
+  if (!body) return null;
+  const m = PROPOSAL_SLUG_RE.exec(body);
+  return m?.[1]?.trim() || null;
+}
+
+/** Return all deduplicated `FND-*` IDs associated with an existing mirror issue/PR. */
+export function constituentFindingIds(
+  issue: Pick<ExistingMirrorIssue, "body" | "findingIds">,
+  fallbackFindingId: string,
+): string[] {
+  if (issue.findingIds && issue.findingIds.length > 0) {
+    return [...new Set(issue.findingIds.map((id) => id.trim().toUpperCase()).filter(Boolean))];
+  }
+  if (issue.body) {
+    const extracted = extractMirrorFindingIds(issue.body);
+    if (extracted.length > 0) return extracted;
+  }
+  return [fallbackFindingId.trim().toUpperCase()];
+}
+
+/**
+ * Return true if an existing mirror issue/PR belongs to the curated proposal pipeline
+ * (`<!-- shrincs-proposal-slug: ... -->`, `type: design-decision` label, or >1 constituent `FND-*` IDs)
+ * and must never be overwritten by single-finding auto-reconciliation.
+ */
+export function isCuratedMirrorIssue(
+  issue: Pick<ExistingMirrorIssue, "body" | "labels" | "findingIds" | "curated" | "proposalSlug">,
+): boolean {
+  if (issue.curated) return true;
+  if (issue.proposalSlug) return true;
+  if (extractMirrorProposalSlug(issue.body)) return true;
+  if (issue.labels?.some((l) => l.trim().toLowerCase() === "type: design-decision")) return true;
+  const ids = issue.findingIds ?? (issue.body ? extractMirrorFindingIds(issue.body) : []);
+  if (ids.length > 1) return true;
+  return false;
 }
 
 export interface MirrorGitHubAdapter {
@@ -185,12 +233,24 @@ export function isRateLimitError(err: unknown): boolean {
 
 const HOLD_CLOSE_MARKER = "<!-- shrincs-mirror-action: closed-pending-review -->";
 
-function renderHoldCloseComment(findingId: string, siteOrigin: string): string {
+function renderHoldCloseComment(findingIds: string | readonly string[], siteOrigin: string): string {
   const origin = siteOrigin.replace(/\/$/, "");
+  const ids = typeof findingIds === "string" ? [findingIds] : [...new Set(findingIds)];
+  if (ids.length <= 1) {
+    const findingId = ids[0] ?? "FND-000000";
+    return [
+      `Closing this mirror issue for \`${findingId}\`: it is currently out of scope for this repository's mirror (for example, targeting another implementation or held pending review on [shrincs.review](${origin}/findings/${findingId}/)).`,
+      "",
+      "Open issues on this mirror are kept strictly limited to confirmed findings directly affecting this repository. If this finding is confirmed in scope for this repository, it will reopen automatically.",
+      "",
+      HOLD_CLOSE_MARKER,
+    ].join("\n");
+  }
+  const links = ids.map((id) => `[\`${id}\`](${origin}/findings/${id}/)`).join(", ");
   return [
-    `Closing this mirror issue for \`${findingId}\`: it is currently out of scope for this repository's mirror (for example, targeting another implementation or held pending review on [shrincs.review](${origin}/findings/${findingId}/)).`,
+    `Closing this mirror issue for ${links}: none of its grouped findings are currently eligible for this repository's mirror.`,
     "",
-    "Open issues on this mirror are kept strictly limited to confirmed findings directly affecting this repository. If this finding is confirmed in scope for this repository, it will reopen automatically.",
+    "Open issues on this mirror are kept strictly limited to confirmed findings directly affecting this repository.",
     "",
     HOLD_CLOSE_MARKER,
   ].join("\n");
@@ -339,10 +399,27 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
 
       const existing = await deps.github.listPublishedFindingIds(mirror.mirror_repo);
 
+      // Aggregate all constituent finding IDs per GitHub issue/PR number so multi-finding curated
+      // Decision Issues and Draft PRs are never prematurely closed or overwritten by single-finding sync.
+      const findingIdsByNumber = new Map<number, Set<string>>();
+      for (const [fid, ex] of existing) {
+        let set = findingIdsByNumber.get(ex.number);
+        if (!set) {
+          set = new Set<string>();
+          findingIdsByNumber.set(ex.number, set);
+        }
+        set.add(fid);
+        for (const id of constituentFindingIds(ex, fid)) set.add(id);
+      }
+
       // Step A: Reconcile existing open issues whose finding is no longer `accepted`.
       if (opts.reconcile) {
+        const closedNumbers = new Set<number>();
         for (const [findingId, ex] of existing) {
           if (matchingById.has(findingId)) continue;
+          const allIds = [...(findingIdsByNumber.get(ex.number) ?? new Set([findingId]))];
+          // For multi-finding curated issues/PRs, only close when ALL constituent findings are no longer eligible.
+          if (allIds.some((id) => matchingById.has(id))) continue;
           if (ex.state === "closed") {
             report.findingRecords.push({
               findingId,
@@ -358,12 +435,16 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
           }
           if (ex.kind !== "issue" || !deps.github.closeIssue) continue;
           if (ex.labels?.includes("review-needed")) continue;
-          const comment = renderHoldCloseComment(findingId, opts.siteOrigin);
+          const comment = renderHoldCloseComment(allIds, opts.siteOrigin);
           const commentLint = lintMirrorText(comment);
           if (commentLint.length > 0) continue;
+          const alreadyClosedInCycle = closedNumbers.has(ex.number);
           if (!opts.dryRun) {
             try {
-              await deps.github.closeIssue(mirror.mirror_repo, ex.number, comment);
+              if (!alreadyClosedInCycle) {
+                await deps.github.closeIssue(mirror.mirror_repo, ex.number, comment);
+                closedNumbers.add(ex.number);
+              }
               await notifyApiPublished(opts, deps, {
                 finding_id: findingId,
                 mirror_key: mirror.key,
@@ -375,7 +456,7 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
                 pinned_commit: synced.syncedCommit,
                 state: "closed",
               });
-              if (writeDelayMs > 0) await sleep(writeDelayMs);
+              if (!alreadyClosedInCycle && writeDelayMs > 0) await sleep(writeDelayMs);
             } catch (err) {
               if (isRateLimitError(err)) {
                 report.rateLimited = true;
@@ -384,6 +465,8 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
               }
               throw err;
             }
+          } else if (!alreadyClosedInCycle) {
+            closedNumbers.add(ex.number);
           }
           summary.reconciledClosed.push({ findingId, mirrorRepo: mirror.mirror_repo, number: ex.number, url: ex.url });
           report.reconciledClosedCount++;
@@ -436,8 +519,13 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
         if (ex) {
           summary.skippedExisting++;
 
+          const exFindingIds = findingIdsByNumber.get(ex.number);
+          const isCurated =
+            isCuratedMirrorIssue(ex) || (exFindingIds !== undefined && exFindingIds.size > 1);
+
           // Reconcile drifted severity/body, missing color labels, or bot-closed issue that returned to `accepted`.
-          if (opts.reconcile && ex.kind === "issue" && !report.rateLimited) {
+          // Never overwrite curated Decision Issues or curated Draft PRs with single-finding bodies/labels.
+          if (opts.reconcile && ex.kind === "issue" && !isCurated && !report.rateLimited) {
             const lintIssues = lintMirrorText(`${rendered.title}\n${rendered.body}`);
             if (lintIssues.length === 0) {
               const preservedLabels = (ex.labels ?? []).filter((l) => !isManagedTaxonomyLabel(l));
