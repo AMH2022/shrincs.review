@@ -8,7 +8,8 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadMirrorsConfig } from "../../checker/src/mirrors.ts";
 import { makeDefaultAwsDdbStateClient } from "../../infra/lambdas/mirror-sync/ddb.ts";
@@ -76,31 +77,65 @@ function parseCliArgs(argv: string[]): CliArgs {
   return out;
 }
 
+const HARDENED_GIT_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.symlinks=false",
+  "-c",
+  "core.quotePath=false",
+] as const;
+
+export function resolveMirrorCacheBase(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  const base = xdg ? join(xdg, "shrincs-mirror") : join(homedir(), ".cache", "shrincs-mirror");
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  chmodSync(base, 0o700);
+  return base;
+}
+
+export function gitHubAuthEnv(token: string): Record<string, string> {
+  const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
+
 function mintTokenViaAwsCli(mirrorRepo: string): string {
-  const outPath = `/dev/shm/broker-${mirrorRepo.replace("/", "-")}-${process.pid}.json`;
-  execFileSync(
-    "aws",
-    [
-      "lambda",
-      "invoke",
-      "--region",
-      DEFAULT_REGION,
-      "--function-name",
-      DEFAULT_BROKER_FN,
-      "--cli-binary-format",
-      "raw-in-base64-out",
-      "--payload",
-      JSON.stringify({ action: "token", repo: mirrorRepo }),
-      outPath,
-    ],
-    { stdio: "ignore" },
-  );
-  const parsed = JSON.parse(readFileSync(outPath, "utf8")) as { token?: string; errorMessage?: string };
-  rmSync(outPath, { force: true });
-  if (!parsed.token) {
-    throw new Error(`No token minted for ${mirrorRepo}: ${parsed.errorMessage ?? "unknown broker error"}`);
+  const shmBase = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+  const secretDir = mkdtempSync(join(shmBase, "shrincs-broker-"));
+  chmodSync(secretDir, 0o700);
+  const outPath = join(secretDir, "response.json");
+  try {
+    execFileSync(
+      "aws",
+      [
+        "lambda",
+        "invoke",
+        "--region",
+        DEFAULT_REGION,
+        "--function-name",
+        DEFAULT_BROKER_FN,
+        "--cli-binary-format",
+        "raw-in-base64-out",
+        "--payload",
+        JSON.stringify({ action: "token", repo: mirrorRepo }),
+        outPath,
+      ],
+      { stdio: "ignore" },
+    );
+    const parsed = JSON.parse(readFileSync(outPath, "utf8")) as { token?: string; errorMessage?: string };
+    if (!parsed.token) {
+      throw new Error(`No token minted for ${mirrorRepo}: ${parsed.errorMessage ?? "unknown broker error"}`);
+    }
+    return parsed.token;
+  } finally {
+    rmSync(secretDir, { recursive: true, force: true });
   }
-  return parsed.token;
 }
 
 function fetchInternalHmacSecret(): string {
@@ -123,14 +158,22 @@ function fetchInternalHmacSecret(): string {
 }
 
 function runGitOut(args: string[], cwd?: string, extraEnv?: Record<string, string>, input?: string): string {
-  const r = spawnSync("git", args, {
+  const r = spawnSync("git", [...HARDENED_GIT_ARGS, ...args], {
     cwd,
     input,
     encoding: "utf8",
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      ...extraEnv,
+    },
   });
   if (r.status !== 0) {
-    const cleanErr = (r.stderr || r.stdout || "").replace(/x-access-token:[^@]+@/g, "x-access-token:***@");
+    const cleanErr = (r.stderr || r.stdout || "")
+      .replace(/x-access-token:[^@]+@/g, "x-access-token:***@")
+      .replace(/AUTHORIZATION:\s*basic\s+\S+/gi, "AUTHORIZATION: basic ***");
     throw new Error(`git ${args[0]} failed (exit ${r.status}): ${cleanErr.slice(0, 400)}`);
   }
   return (r.stdout ?? "").trim();
@@ -138,8 +181,9 @@ function runGitOut(args: string[], cwd?: string, extraEnv?: Record<string, strin
 
 function makeGitBaseBranchSyncer(getToken: (repo: string) => Promise<string>): MirrorGitHubAdapter["syncCleanBaseBranch"] {
   return async ({ sourceRepo, mirrorRepo, targetCommit, sourceBranch }) => {
-    const bareRoot = "/tmp/shrincs-mirror-bare";
-    mkdirSync(bareRoot, { recursive: true });
+    const bareRoot = join(resolveMirrorCacheBase(), "bare");
+    mkdirSync(bareRoot, { recursive: true, mode: 0o700 });
+    chmodSync(bareRoot, 0o700);
     const bareDir = join(bareRoot, `${mirrorRepo.split("/")[1]}.git`);
     if (!existsSync(bareDir)) runGitOut(["init", "--bare", bareDir]);
 
@@ -170,11 +214,12 @@ function makeGitBaseBranchSyncer(getToken: (repo: string) => Promise<string>): M
     const cleanTree = runGitOut(["write-tree"], bareDir, idxEnv);
 
     const tok = await getToken(mirrorRepo);
-    const dstUrl = `https://x-access-token:${tok}@github.com/${mirrorRepo}.git`;
+    const dstUrl = `https://github.com/${mirrorRepo}.git`;
+    const authEnv = gitHubAuthEnv(tok);
 
     let parentSha: string | null = null;
     try {
-      runGitOut(["fetch", "--no-tags", "--depth=1", dstUrl, "refs/heads/main:refs/remotes/mirror/main"], bareDir);
+      runGitOut(["fetch", "--no-tags", "--depth=1", dstUrl, "refs/heads/main:refs/remotes/mirror/main"], bareDir, authEnv);
       parentSha = runGitOut(["rev-parse", "refs/remotes/mirror/main"], bareDir);
       const existingTree = runGitOut(["rev-parse", "refs/remotes/mirror/main^{tree}"], bareDir);
       const existingMsg = runGitOut(["log", "-1", "--format=%B", parentSha], bareDir);
@@ -194,7 +239,7 @@ function makeGitBaseBranchSyncer(getToken: (repo: string) => Promise<string>): M
     ].join("\n");
     const commitArgs = ["commit-tree", cleanTree, ...(parentSha ? ["-p", parentSha] : [])];
     const mirrorCommit = runGitOut(commitArgs, bareDir, idxEnv, commitMsg);
-    runGitOut(["push", dstUrl, `${mirrorCommit}:refs/heads/main`], bareDir);
+    runGitOut(["push", dstUrl, `${mirrorCommit}:refs/heads/main`], bareDir, authEnv);
     return { syncedCommit: targetCommit, updated: true };
   };
 }
@@ -341,8 +386,10 @@ async function cmdSync(args: CliArgs): Promise<void> {
   );
 }
 
-const args = parseCliArgs(process.argv.slice(2));
-(args.mode === "status" ? cmdStatus(args) : cmdSync(args)).catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  const args = parseCliArgs(process.argv.slice(2));
+  (args.mode === "status" ? cmdStatus(args) : cmdSync(args)).catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

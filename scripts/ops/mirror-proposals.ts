@@ -19,8 +19,8 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { signInternal } from "../../checker/src/internal-hmac.ts";
 import { MIRROR_LABELS, extractMirrorFindingIds, lintMirrorText, mirrorLabelsForFinding } from "../../checker/src/mirror-docs.ts";
@@ -56,7 +56,42 @@ const DEFAULT_API_BASE = process.env.TASK_API_BASE ?? "https://shrincs.review";
 const DEFAULT_BROKER_FN = process.env.BROKER_FUNCTION_NAME ?? "shrincs-review-broker-mirror";
 const DEFAULT_STATE_TABLE = process.env.STATE_TABLE ?? "shrincs-review-mirror-state";
 const DEFAULT_HMAC_SECRET_ID = process.env.INTERNAL_HMAC_SECRET_ARN ?? "shrincs-review/internal-hmac";
-const DEFAULT_CACHE_ROOT = process.env.MIRROR_CACHE_ROOT ?? "/var/tmp/shrincs-mirror-caches";
+const DEFAULT_MIRROR_BOT_LOGINS = ["shrincs-mirror-bot[bot]"] as const;
+
+const HARDENED_GIT_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.symlinks=false",
+  "-c",
+  "core.quotePath=false",
+] as const;
+
+export function resolveMirrorCacheBase(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  const base = xdg ? join(xdg, "shrincs-mirror") : join(homedir(), ".cache", "shrincs-mirror");
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  chmodSync(base, 0o700);
+  return base;
+}
+
+function resolveCacheRoot(): string {
+  const root = process.env.MIRROR_CACHE_ROOT?.trim() || join(resolveMirrorCacheBase(), "caches");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  return root;
+}
+
+export function gitHubAuthEnv(token: string): Record<string, string> {
+  const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
 
 interface CliArgs {
   repoRoot: string;
@@ -124,29 +159,35 @@ const tokenCache = new Map<string, string>();
 function getMirrorToken(mirrorRepo: string): string {
   const hit = tokenCache.get(mirrorRepo);
   if (hit) return hit;
-  const p = `/dev/shm/prop-broker-${mirrorRepo.replace("/", "-")}-${process.pid}.json`;
-  execFileSync(
-    "aws",
-    [
-      "lambda",
-      "invoke",
-      "--region",
-      DEFAULT_REGION,
-      "--function-name",
-      DEFAULT_BROKER_FN,
-      "--cli-binary-format",
-      "raw-in-base64-out",
-      "--payload",
-      JSON.stringify({ action: "token", repo: mirrorRepo }),
-      p,
-    ],
-    { stdio: "ignore" },
-  );
-  const parsed = JSON.parse(readFileSync(p, "utf8")) as { token?: string; errorMessage?: string };
-  rmSync(p, { force: true });
-  if (!parsed.token) throw new Error(`Broker minted no token for ${mirrorRepo}: ${parsed.errorMessage ?? "unknown"}`);
-  tokenCache.set(mirrorRepo, parsed.token);
-  return parsed.token;
+  const shmBase = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+  const secretDir = mkdtempSync(join(shmBase, "shrincs-prop-broker-"));
+  chmodSync(secretDir, 0o700);
+  const p = join(secretDir, "response.json");
+  try {
+    execFileSync(
+      "aws",
+      [
+        "lambda",
+        "invoke",
+        "--region",
+        DEFAULT_REGION,
+        "--function-name",
+        DEFAULT_BROKER_FN,
+        "--cli-binary-format",
+        "raw-in-base64-out",
+        "--payload",
+        JSON.stringify({ action: "token", repo: mirrorRepo }),
+        p,
+      ],
+      { stdio: "ignore" },
+    );
+    const parsed = JSON.parse(readFileSync(p, "utf8")) as { token?: string; errorMessage?: string };
+    if (!parsed.token) throw new Error(`Broker minted no token for ${mirrorRepo}: ${parsed.errorMessage ?? "unknown"}`);
+    tokenCache.set(mirrorRepo, parsed.token);
+    return parsed.token;
+  } finally {
+    rmSync(secretDir, { recursive: true, force: true });
+  }
 }
 
 function getInternalHmacSecret(): string {
@@ -209,7 +250,7 @@ async function ensureMirrorLabels(mirrorRepo: string): Promise<void> {
   }
 }
 
-interface MirrorGitHubItem {
+export interface MirrorGitHubItem {
   number: number;
   title: string;
   state: "open" | "closed";
@@ -221,40 +262,105 @@ interface MirrorGitHubItem {
   proposalSlug: string | null;
 }
 
-async function listOpenMirrorItems(mirrorRepo: string): Promise<MirrorGitHubItem[]> {
+export interface RawMirrorIssueItem {
+  number: number;
+  title: string;
+  state: "open" | "closed";
+  html_url: string;
+  body?: string;
+  user?: { login?: string } | null;
+  pull_request?: unknown;
+  head?: { repo?: { full_name?: string } | null } | null;
+  labels?: Array<{ name?: string } | string>;
+}
+
+export interface RawMirrorPullItem {
+  number: number;
+  user?: { login?: string } | null;
+  head?: { repo?: { full_name?: string } | null } | null;
+}
+
+/**
+ * SEC-13: Filter mirror issues/PRs strictly to items authored by the mirror bot
+ * (`shrincs-mirror-bot[bot]` by default) and, for PRs, originating from `mirrorRepo` itself.
+ */
+export function filterTrustedOpenMirrorItems(
+  mirrorRepo: string,
+  issues: readonly RawMirrorIssueItem[],
+  pullsByNumber?: ReadonlyMap<number, RawMirrorPullItem>,
+  botLogins: readonly string[] = DEFAULT_MIRROR_BOT_LOGINS,
+): MirrorGitHubItem[] {
+  const allowedBots = new Set(botLogins.map((b) => b.trim().toLowerCase()));
+  const expectedRepo = mirrorRepo.trim().toLowerCase();
   const out: MirrorGitHubItem[] = [];
-  for (let page = 1; page <= 20; page++) {
-    const batch = await ghApi<
-      Array<{
-        number: number;
-        title: string;
-        state: "open" | "closed";
-        html_url: string;
-        body?: string;
-        pull_request?: unknown;
-        labels?: Array<{ name?: string } | string>;
-      }>
-    >(mirrorRepo, "GET", `/repos/${mirrorRepo}/issues?state=open&per_page=100&page=${page}`);
-    for (const i of batch) {
-      const body = i.body ?? "";
-      const findingIds = extractMirrorFindingIds(body);
-      const slugMatch = /<!--\s*shrincs-proposal-slug:\s*([^\s]+)\s*-->/i.exec(body);
-      const labels = (i.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean);
-      out.push({
-        number: i.number,
-        title: i.title,
-        state: i.state,
-        html_url: i.html_url,
-        body,
-        isPr: Boolean(i.pull_request),
-        labels,
-        findingIds,
-        proposalSlug: slugMatch ? slugMatch[1]! : null,
-      });
+
+  for (const i of issues) {
+    const author = i.user?.login?.trim().toLowerCase() ?? "";
+    if (!author || !allowedBots.has(author)) continue;
+
+    const isPr = Boolean(i.pull_request);
+    if (isPr) {
+      const prMeta = pullsByNumber?.get(i.number);
+      const headRepo = i.head?.repo?.full_name ?? prMeta?.head?.repo?.full_name ?? "";
+      if (!headRepo || headRepo.trim().toLowerCase() !== expectedRepo) continue;
+      if (prMeta) {
+        const prAuthor = prMeta.user?.login?.trim().toLowerCase() ?? "";
+        if (!prAuthor || !allowedBots.has(prAuthor)) continue;
+      }
     }
-    if (batch.length < 100) break;
+
+    const body = i.body ?? "";
+    const findingIds = extractMirrorFindingIds(body);
+    const slugMatch = /<!--\s*shrincs-proposal-slug:\s*([^\s]+)\s*-->/i.exec(body);
+    const labels = (i.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean);
+    out.push({
+      number: i.number,
+      title: i.title,
+      state: i.state,
+      html_url: i.html_url,
+      body,
+      isPr,
+      labels,
+      findingIds,
+      proposalSlug: slugMatch ? slugMatch[1]! : null,
+    });
   }
   return out;
+}
+
+async function listOpenMirrorItems(mirrorRepo: string): Promise<MirrorGitHubItem[]> {
+  const rawIssues: RawMirrorIssueItem[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const batch = await ghApi<RawMirrorIssueItem[]>(
+      mirrorRepo,
+      "GET",
+      `/repos/${mirrorRepo}/issues?state=open&per_page=100&page=${page}`,
+    );
+    rawIssues.push(...batch);
+    if (batch.length < 100) break;
+  }
+
+  const botLogins = process.env.MIRROR_BOT_LOGINS
+    ? process.env.MIRROR_BOT_LOGINS.split(",").map((s) => s.trim()).filter(Boolean)
+    : DEFAULT_MIRROR_BOT_LOGINS;
+  const allowedBots = new Set(botLogins.map((b) => b.toLowerCase()));
+  const needsPullMetadata = rawIssues.some(
+    (i) => Boolean(i.pull_request) && allowedBots.has(i.user?.login?.trim().toLowerCase() ?? "") && !i.head?.repo?.full_name,
+  );
+  const pullsByNumber = new Map<number, RawMirrorPullItem>();
+  if (needsPullMetadata) {
+    for (let page = 1; page <= 20; page++) {
+      const batch = await ghApi<RawMirrorPullItem[]>(
+        mirrorRepo,
+        "GET",
+        `/repos/${mirrorRepo}/pulls?state=open&per_page=100&page=${page}`,
+      );
+      for (const pr of batch) pullsByNumber.set(pr.number, pr);
+      if (batch.length < 100) break;
+    }
+  }
+
+  return filterTrustedOpenMirrorItems(mirrorRepo, rawIssues, pullsByNumber, botLogins);
 }
 
 async function fetchExistingScreeningRows(mirrorRepo: string): Promise<ScreenedFindingEntry[]> {
@@ -322,25 +428,29 @@ async function notifyApiPublished(
   }
 }
 
-function runGit(args: string[], cwd: string, input?: string): string {
+function runGit(args: string[], cwd: string, input?: string, extraEnv?: Record<string, string>): string {
   const env = {
     ...buildZeroSecretSandboxEnv(),
     GIT_AUTHOR_NAME: "shrincs-mirror-bot",
     GIT_AUTHOR_EMAIL: "ops+mirror@shrincs.review",
     GIT_COMMITTER_NAME: "shrincs-mirror-bot",
     GIT_COMMITTER_EMAIL: "ops+mirror@shrincs.review",
+    ...(extraEnv ?? {}),
   };
-  const r = spawnSync("git", args, { cwd, input, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env });
+  const r = spawnSync("git", [...HARDENED_GIT_ARGS, ...args], { cwd, input, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env });
   if (r.status !== 0) {
-    const cleanErr = (r.stderr || r.stdout || "").replace(/x-access-token:[^@]+@/g, "x-access-token:***@");
+    const cleanErr = (r.stderr || r.stdout || "")
+      .replace(/x-access-token:[^@]+@/g, "x-access-token:***@")
+      .replace(/AUTHORIZATION:\s*basic\s+\S+/gi, "AUTHORIZATION: basic ***");
     throw new Error(`git ${args[0]} failed: ${cleanErr.slice(0, 400)}`);
   }
   return (r.stdout ?? "").trim();
 }
 
 function prepareMirrorClone(mirrorRepo: string): string {
-  const root = "/tmp/shrincs-proposal-clones";
-  mkdirSync(root, { recursive: true });
+  const root = join(resolveMirrorCacheBase(), "clones");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
   const dir = join(root, mirrorRepo.split("/")[1]!);
   const url = `https://github.com/${mirrorRepo}.git`;
   if (!existsSync(join(dir, ".git"))) {
@@ -356,6 +466,7 @@ function prepareMirrorClone(mirrorRepo: string): string {
 
 function pushProposalBranch(mirrorRepo: string, mirrorCloneDir: string, verified: VerifiedProposal): void {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-push-"));
+  chmodSync(scratch, 0o700);
   try {
     runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
     runGit(["checkout", "--quiet", "-B", verified.branch, "main"], scratch);
@@ -363,8 +474,8 @@ function pushProposalBranch(mirrorRepo: string, mirrorCloneDir: string, verified
     runGit(["add", "-A"], scratch);
     runGit(["commit", "--quiet", "-m", verified.commitMessage], scratch);
     const tok = getMirrorToken(mirrorRepo);
-    const dstUrl = `https://x-access-token:${tok}@github.com/${mirrorRepo}.git`;
-    runGit(["push", "--quiet", "-f", dstUrl, `HEAD:refs/heads/${verified.branch}`], scratch);
+    const dstUrl = `https://github.com/${mirrorRepo}.git`;
+    runGit(["push", "--quiet", "-f", dstUrl, `HEAD:refs/heads/${verified.branch}`], scratch, undefined, gitHubAuthEnv(tok));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -372,6 +483,7 @@ function pushProposalBranch(mirrorRepo: string, mirrorCloneDir: string, verified
 
 function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Record<string, string>): void {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-dossier-"));
+  chmodSync(scratch, 0o700);
   try {
     runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
     runGit(["checkout", "--quiet", "-B", "review-dossier", "main"], scratch);
@@ -383,8 +495,8 @@ function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Re
     runGit(["add", "review"], scratch);
     runGit(["commit", "--quiet", "-m", "Update review-dossier screening index, decisions, and validation"], scratch);
     const tok = getMirrorToken(mirrorRepo);
-    const dstUrl = `https://x-access-token:${tok}@github.com/${mirrorRepo}.git`;
-    runGit(["push", "--quiet", "-f", dstUrl, "HEAD:refs/heads/review-dossier"], scratch);
+    const dstUrl = `https://github.com/${mirrorRepo}.git`;
+    runGit(["push", "--quiet", "-f", dstUrl, "HEAD:refs/heads/review-dossier"], scratch, undefined, gitHubAuthEnv(tok));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -585,8 +697,9 @@ async function processMirror(opts: {
 
   // Stage 2: Sandboxed patch synthesis & real test execution for Draft PR plans
   const mirrorCloneDir = prepareMirrorClone(mirror.mirror_repo);
-  const cacheDir = join(DEFAULT_CACHE_ROOT, mirror.key);
-  mkdirSync(cacheDir, { recursive: true });
+  const cacheDir = join(resolveCacheRoot(), mirror.key);
+  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  chmodSync(cacheDir, 0o700);
   const testCommand = mirror.patch_writer?.test_command ?? "true";
   const docsTestCommand = mirror.patch_writer?.docs_test_command;
   const effectiveTimeoutSec = mirror.patch_writer?.test_timeout_sec ?? args.testTimeoutSec;
@@ -933,8 +1046,9 @@ async function main(): Promise<void> {
       const testCommand = mirror.patch_writer?.test_command ?? "true";
       const timeoutSec = mirror.patch_writer?.test_timeout_sec ?? args.testTimeoutSec;
       const cloneDir = prepareMirrorClone(mirror.mirror_repo);
-      const cacheDir = join(DEFAULT_CACHE_ROOT, mirror.key);
-      mkdirSync(cacheDir, { recursive: true });
+      const cacheDir = join(resolveCacheRoot(), mirror.key);
+      mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+      chmodSync(cacheDir, 0o700);
       process.stdout.write(`[preflight] ${mirror.key} (${mirror.mirror_repo}) ... `);
       const res = verifyBaselineTestCommand({
         mirrorCloneDir: cloneDir,
@@ -1043,7 +1157,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

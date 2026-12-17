@@ -72,6 +72,7 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
       sender: { id: 4242, login: "upstream-maint", type: "User" },
       issue: {
         number: 12,
+        user: { login: "shrincs-mirror-bot[bot]" },
         body: "Finding details...\n\n<!-- shrincs-finding-id: FND-024664 -->",
         labels: [{ name: "intended-behavior" }],
       },
@@ -128,6 +129,92 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     expect(postedHeaders["x-shrincs-signature-v2-256"]).toBeTruthy();
     expect(comments).toHaveLength(1);
     expect(comments[0]!.body).toContain("TASK-914002");
+  });
+
+  it("ignores spoofed finding_id markers on non-bot issues and foreign-fork PRs (SEC-13)", async () => {
+    const secret = "test-mirror-webhook-secret";
+    const queued: MirrorFeedbackQueueMessage[] = [];
+
+    const sign = (raw: string) => `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
+
+    // 1. External user opens an issue embedding a spoofed finding_id marker
+    const spoofedIssue = JSON.stringify({
+      action: "created",
+      repository: { full_name: "shrincsnet/review-libshrincs" },
+      sender: { id: 9001, login: "evil-user", type: "User" },
+      issue: {
+        number: 77,
+        user: { login: "evil-user" },
+        body: "Spoofed issue\n<!-- shrincs-finding-id: FND-999999 -->",
+        labels: [{ name: "invalid" }],
+      },
+      comment: { body: "/invalid" },
+    });
+    const r1 = await handleMirrorWebhook(
+      { headers: { "x-hub-signature-256": sign(spoofedIssue), "x-github-event": "issue_comment", "x-github-delivery": "deliv-spoof-1" }, rawBody: spoofedIssue },
+      { webhookSecret: secret, allowedRepos: ["shrincsnet/review-libshrincs"] },
+      { enqueue: async (m) => void queued.push(m) },
+    );
+    expect(r1.statusCode).toBe(200);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.finding_id).toBeNull();
+
+    // Translator drops it as unlinked-mirror-thread when no authoritative publication exists
+    const tr1 = await translateMirrorFeedback(
+      queued[0]!,
+      {
+        apiBase: "http://10.42.1.10:8080",
+        internalHmacSecret: "internal-secret",
+        siteOrigin: "https://shrincs.review",
+        mirrorKeyByRepo: new Map([["shrincsnet/review-libshrincs", "libshrincs"]]),
+      },
+      {
+        fetch: (async () => {
+          throw new Error("should not POST unlinked spoofed thread");
+        }) as typeof fetch,
+      },
+    );
+    expect(tr1).toEqual({ forwarded: false, reason: "unlinked-mirror-thread" });
+
+    // 2. Issue with missing user object must also fail closed (finding_id = null)
+    const missingAuthor = JSON.stringify({
+      action: "labeled",
+      repository: { full_name: "shrincsnet/review-libshrincs" },
+      sender: { id: 4242, login: "upstream-maint", type: "User" },
+      issue: {
+        number: 78,
+        body: "<!-- shrincs-finding-id: FND-888888 -->",
+        labels: [{ name: "invalid" }],
+      },
+    });
+    const r2 = await handleMirrorWebhook(
+      { headers: { "x-hub-signature-256": sign(missingAuthor), "x-github-event": "issues", "x-github-delivery": "deliv-spoof-2" }, rawBody: missingAuthor },
+      { webhookSecret: secret, allowedRepos: ["shrincsnet/review-libshrincs"] },
+      { enqueue: async (m) => void queued.push(m) },
+    );
+    expect(r2.statusCode).toBe(200);
+    expect(queued[1]!.finding_id).toBeNull();
+
+    // 3. External fork PR must not trust body finding_id even if bot login were matched
+    const forkPr = JSON.stringify({
+      action: "labeled",
+      repository: { full_name: "shrincsnet/review-libshrincs" },
+      sender: { id: 4242, login: "upstream-maint", type: "User" },
+      pull_request: {
+        number: 79,
+        user: { login: "shrincs-mirror-bot[bot]" },
+        head: { repo: { full_name: "attacker/review-libshrincs" } },
+        body: "<!-- shrincs-finding-id: FND-777777 -->",
+        labels: [{ name: "useful" }],
+      },
+    });
+    const r3 = await handleMirrorWebhook(
+      { headers: { "x-hub-signature-256": sign(forkPr), "x-github-event": "pull_request", "x-github-delivery": "deliv-spoof-3" }, rawBody: forkPr },
+      { webhookSecret: secret, allowedRepos: ["shrincsnet/review-libshrincs"] },
+      { enqueue: async (m) => void queued.push(m) },
+    );
+    expect(r3.statusCode).toBe(200);
+    expect(queued[2]!.finding_id).toBeNull();
   });
 
   it("mirror-sync exports REQUIRED_ENV, parses defaults, and filters tarball paths to mirror inputs only", () => {

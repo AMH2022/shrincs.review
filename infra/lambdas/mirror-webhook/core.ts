@@ -129,7 +129,14 @@ export async function handleMirrorWebhook(
   }
 
   const issueOrPr = (payload.issue ?? payload.pull_request) as
-    | { number?: unknown; body?: unknown; labels?: Array<{ name?: unknown }>; merged?: unknown }
+    | {
+        number?: unknown;
+        body?: unknown;
+        labels?: Array<{ name?: unknown }>;
+        merged?: unknown;
+        user?: { login?: unknown };
+        head?: { repo?: { full_name?: unknown } | null };
+      }
     | undefined;
   const githubNumber = typeof issueOrPr?.number === "number" ? issueOrPr.number : 0;
   if (!githubNumber) {
@@ -142,7 +149,20 @@ export async function handleMirrorWebhook(
   const commentObj = (payload.comment ?? payload.review) as { body?: unknown; state?: unknown } | undefined;
   const bodyText = typeof commentObj?.body === "string" ? commentObj.body : "";
   const reviewState = typeof commentObj?.state === "string" ? commentObj.state : null;
-  const findingId = extractFindingIdFromBody(typeof issueOrPr?.body === "string" ? issueOrPr.body : null);
+
+  // SEC-13: Only trust `<!-- shrincs-finding-id: FND-... -->` markers in items authored by the mirror bot
+  // (and for pull requests, originating from the mirror repository itself rather than an external fork).
+  const itemAuthorLogin = typeof issueOrPr?.user?.login === "string" ? issueOrPr.user.login.trim().toLowerCase() : "";
+  const isBotAuthoredItem = Boolean(itemAuthorLogin) && botLogins.has(itemAuthorLogin);
+  const prHeadRepo =
+    payload.pull_request && typeof issueOrPr?.head?.repo?.full_name === "string"
+      ? issueOrPr.head.repo.full_name.trim().toLowerCase()
+      : null;
+  const isForeignPrHead = prHeadRepo !== null && prHeadRepo !== repoFull.toLowerCase();
+  const findingId =
+    isBotAuthoredItem && !isForeignPrHead
+      ? extractFindingIdFromBody(typeof issueOrPr?.body === "string" ? issueOrPr.body : null)
+      : null;
 
   const msg: MirrorFeedbackQueueMessage = {
     delivery_id: deliveryId,

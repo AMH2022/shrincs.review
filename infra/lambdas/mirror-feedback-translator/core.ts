@@ -38,7 +38,8 @@ export async function translateMirrorFeedback(
   const mirrorKey = cfg.mirrorKeyByRepo.get(msg.mirror_repo.toLowerCase());
   if (!mirrorKey) return { forwarded: false, reason: "unknown-mirror-repo" };
 
-  const findingId = msg.finding_id ?? (await deps.lookupFindingId?.(msg.mirror_repo, msg.github_number)) ?? null;
+  const rawFindingId = msg.finding_id ?? (await deps.lookupFindingId?.(msg.mirror_repo, msg.github_number)) ?? null;
+  const findingId = rawFindingId && /^FND-\d{6,}$/i.test(rawFindingId) ? rawFindingId.toUpperCase() : null;
   if (!findingId) return { forwarded: false, reason: "unlinked-mirror-thread" };
 
   const repoPermission = (await deps.lookupRepoPermission?.(msg.mirror_repo, msg.actor_login)) ?? null;

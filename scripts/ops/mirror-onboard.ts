@@ -20,8 +20,8 @@
  *   bun scripts/ops/mirror-onboard.ts --key <mirror-key> [--run-proposals] [--max-prs 10] [--skip-preflight]
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { MIRROR_LABELS, renderMirrorWelcomeIssue } from "../../checker/src/mirror-docs.ts";
 import { loadMirrorsConfig } from "../../checker/src/mirrors.ts";
@@ -31,7 +31,41 @@ import { loadActivePins } from "../../infra/mirror-worker/src/runtime.ts";
 const DEFAULT_REGION = process.env.AWS_REGION ?? "us-east-1";
 const DEFAULT_BROKER_FN = process.env.BROKER_FUNCTION_NAME ?? "shrincs-review-broker-mirror";
 const DEFAULT_SITE_ORIGIN = process.env.SITE_ORIGIN ?? "https://shrincs.review";
-const DEFAULT_CACHE_ROOT = process.env.MIRROR_CACHE_ROOT ?? "/var/tmp/shrincs-mirror-caches";
+
+const HARDENED_GIT_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.symlinks=false",
+  "-c",
+  "core.quotePath=false",
+] as const;
+
+export function resolveMirrorCacheBase(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  const base = xdg ? join(xdg, "shrincs-mirror") : join(homedir(), ".cache", "shrincs-mirror");
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  chmodSync(base, 0o700);
+  return base;
+}
+
+function resolveCacheRoot(): string {
+  const root = process.env.MIRROR_CACHE_ROOT?.trim() || join(resolveMirrorCacheBase(), "caches");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  return root;
+}
+
+export function gitHubAuthEnv(token: string): Record<string, string> {
+  const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
 
 interface Args {
   repoRoot: string;
@@ -73,7 +107,10 @@ function parseArgs(argv: string[]): Args {
 }
 
 function requestBrokerToken(mirrorRepo: string): { ok: true; token: string } | { ok: false; error: string } {
-  const tmp = `/dev/shm/onboard-broker-${mirrorRepo.replace("/", "-")}-${process.pid}.json`;
+  const shmBase = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+  const secretDir = mkdtempSync(join(shmBase, "shrincs-onboard-broker-"));
+  chmodSync(secretDir, 0o700);
+  const tmp = join(secretDir, "response.json");
   try {
     execFileSync(
       "aws",
@@ -98,7 +135,7 @@ function requestBrokerToken(mirrorRepo: string): { ok: true; token: string } | {
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   } finally {
-    rmSync(tmp, { force: true });
+    rmSync(secretDir, { recursive: true, force: true });
   }
 }
 
@@ -119,17 +156,21 @@ async function ghApi<T>(token: string, method: string, path: string, body?: unkn
   return text ? (JSON.parse(text) as T) : (undefined as T);
 }
 
-function runGit(args: string[], cwd: string): string {
+function runGit(args: string[], cwd: string, extraEnv?: Record<string, string>): string {
   const env = {
     ...buildZeroSecretSandboxEnv(),
     GIT_AUTHOR_NAME: "shrincs-mirror-bot",
     GIT_AUTHOR_EMAIL: "ops+mirror@shrincs.review",
     GIT_COMMITTER_NAME: "shrincs-mirror-bot",
     GIT_COMMITTER_EMAIL: "ops+mirror@shrincs.review",
+    ...(extraEnv ?? {}),
   };
-  const r = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env });
+  const r = spawnSync("git", [...HARDENED_GIT_ARGS, ...args], { cwd, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env });
   if (r.status !== 0) {
-    throw new Error(`git ${args[0]} failed: ${(r.stderr || r.stdout || "").replace(/x-access-token:[^@]+@/g, "***").slice(0, 400)}`);
+    const cleanErr = (r.stderr || r.stdout || "")
+      .replace(/x-access-token:[^@]+@/g, "***")
+      .replace(/AUTHORIZATION:\s*basic\s+\S+/gi, "AUTHORIZATION: basic ***");
+    throw new Error(`git ${args[0]} failed: ${cleanErr.slice(0, 400)}`);
   }
   return (r.stdout ?? "").trim();
 }
@@ -201,6 +242,7 @@ async function main(): Promise<void> {
 
   // 4. Sync pinned `main` from source_repo@pin.commit with `.github/workflows` stripped
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-onboard-"));
+  chmodSync(scratch, 0o700);
   try {
     runGit(["init", "-q", "-b", "main"], scratch);
     runGit(["remote", "add", "upstream", `https://github.com/${mirror.source_repo}.git`], scratch);
@@ -215,8 +257,8 @@ async function main(): Promise<void> {
         runGit(["commit", "-q", "-m", `Strip upstream .github/workflows on mirror pin ${pin.commit.slice(0, 12)}`], scratch);
       }
     }
-    const pushUrl = `https://x-access-token:${token}@github.com/${mirror.mirror_repo}.git`;
-    runGit(["push", "--quiet", "-f", pushUrl, "HEAD:refs/heads/main"], scratch);
+    const pushUrl = `https://github.com/${mirror.mirror_repo}.git`;
+    runGit(["push", "--quiet", "-f", pushUrl, "HEAD:refs/heads/main"], scratch, gitHubAuthEnv(token));
     console.log(`  [ok] synced main -> ${mirror.source_repo}@${pin.commit.slice(0, 12)} (.github/workflows stripped)`);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -235,8 +277,12 @@ async function main(): Promise<void> {
   }
   console.log(`  [ok] synced ${MIRROR_LABELS.length} color-coded labels`);
 
-  const issues = await ghApi<Array<{ number: number; title: string }>>(token, "GET", `/repos/${mirror.mirror_repo}/issues?state=all&per_page=10`);
-  if (!issues.some((i) => i.title.startsWith("Start Here:"))) {
+  const issues = await ghApi<Array<{ number: number; title: string; user?: { login?: string } | null; pull_request?: unknown }>>(
+    token,
+    "GET",
+    `/repos/${mirror.mirror_repo}/issues?state=all&per_page=10`,
+  );
+  if (!issues.some((i) => !i.pull_request && i.title.startsWith("Start Here:") && (i.user?.login ?? "").toLowerCase() === "shrincs-mirror-bot[bot]")) {
     const welcome = renderMirrorWelcomeIssue({
       sourceRepo: mirror.source_repo,
       mirrorRepo: mirror.mirror_repo,
@@ -252,13 +298,15 @@ async function main(): Promise<void> {
 
   // 6. Run baseline toolchain preflight on clean pinned main
   if (!args.skipPreflight && mirror.patch_writer?.enabled && mirror.patch_writer.test_command) {
-    const cloneRoot = "/tmp/shrincs-proposal-clones";
-    mkdirSync(cloneRoot, { recursive: true });
+    const cloneRoot = join(resolveMirrorCacheBase(), "clones");
+    mkdirSync(cloneRoot, { recursive: true, mode: 0o700 });
+    chmodSync(cloneRoot, 0o700);
     const cloneDir = join(cloneRoot, mirror.mirror_repo.split("/")[1]!);
     rmSync(cloneDir, { recursive: true, force: true });
     runGit(["clone", "--quiet", "--depth=1", "--branch", "main", `https://github.com/${mirror.mirror_repo}.git`, cloneDir], cloneRoot);
-    const cacheDir = join(DEFAULT_CACHE_ROOT, mirror.key);
-    mkdirSync(cacheDir, { recursive: true });
+    const cacheDir = join(resolveCacheRoot(), mirror.key);
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    chmodSync(cacheDir, 0o700);
     console.log(`  running baseline toolchain preflight: \`${mirror.patch_writer.test_command}\` ...`);
     const pre = verifyBaselineTestCommand({
       mirrorCloneDir: cloneDir,
@@ -294,7 +342,9 @@ async function main(): Promise<void> {
   console.log(`\nOnboarding complete for [${mirror.key}] (${mirror.mirror_repo}).`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

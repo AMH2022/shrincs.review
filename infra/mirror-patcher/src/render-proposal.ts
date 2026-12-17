@@ -286,7 +286,7 @@ export function renderReviewDossierFiles(opts: {
   return {
     "review/README.md": sanitizeMirrorOutbound(readme.join("\n")),
     "review/decisions.md": sanitizeMirrorOutbound(decisions.join("\n")),
-    "review/screening.tsv": screening.join("\n"),
+    "review/screening.tsv": sanitizeMirrorOutbound(screening.join("\n")),
     "review/validation.md": sanitizeMirrorOutbound(validation.join("\n")),
   };
 }

@@ -101,4 +101,59 @@ describe("mirror-docs plain-English renderer & F5/jargon linter", () => {
     expect(extractMirrorFindingIds(body)).toEqual(["FND-056694", "FND-058254", "FND-058198"]);
     expect(extractMirrorFindingIds("No markers here")).toEqual([]);
   });
+
+  it("blocks CommonMark double-backtick & tilde-fence F5 smuggling, punctuation-adjacent mentions, owner/repo@sha, and www.github.com URLs (SEC-40b)", () => {
+    // Double-backtick smuggling: ``a`b`` is one code span; @victim is live prose; trailing `c is unclosed.
+    const doubleBacktick = "``a`b`` @victim `c";
+    expect(lintMirrorText(doubleBacktick).map((i) => `${i.rule}:${i.match}`)).toContain("f5.mention:@victim");
+    const sanitizedDouble = sanitizeMirrorOutbound(doubleBacktick);
+    expect(sanitizedDouble).toContain("`@victim`");
+    expect(lintMirrorText(sanitizedDouble)).toEqual([]);
+
+    // Leading stray backtick before live mention must not desync newly added backticks
+    const leadingStray = "`c @victim";
+    expect(lintMirrorText(leadingStray).map((i) => `${i.rule}:${i.match}`)).toContain("f5.mention:@victim");
+    const sanitizedLeading = sanitizeMirrorOutbound(leadingStray);
+    expect(lintMirrorText(sanitizedLeading)).toEqual([]);
+
+    // Tilde fence wrapping literal ``` must not hide live @victim after the tilde fence closes
+    const tildeSmuggle = ["~~~", "```", "~~~", "@victim", "```"].join("\n");
+    expect(lintMirrorText(tildeSmuggle).map((i) => `${i.rule}:${i.match}`)).toContain("f5.mention:@victim");
+    expect(lintMirrorText(sanitizeMirrorOutbound(tildeSmuggle))).toEqual([]);
+
+    // Four-backtick fence wrapping literal ``` must not hide live link after fence closes
+    const fourBacktickSmuggle = ["````", "```", "````", "https://www.github.com/SHRINCS/libshrincs/issues/99", "```"].join("\n");
+    expect(lintMirrorText(fourBacktickSmuggle).map((i) => i.rule)).toContain("f5.upstream-url");
+    expect(lintMirrorText(sanitizeMirrorOutbound(fourBacktickSmuggle))).toEqual([]);
+
+    // Legitimate double-backtick code span containing @safe stays untouched
+    const legitDouble = "Use ``foo` @safe bar`` literally.";
+    expect(lintMirrorText(legitDouble)).toEqual([]);
+    expect(sanitizeMirrorOutbound(legitDouble)).toBe(legitDouble);
+
+    // Punctuation-adjacent mentions, owner/repo@sha, www.github.com URLs, and emails
+    const punctuationRaw =
+      "Check **@alice**, [@bob], ,SHRINCS/libshrincs#7, SHRINCS/libshrincs@deadbeef1234, https://www.github.com/SHRINCS/libshrincs/pull/4, and email ops+mirror@shrincs.review.";
+    const rawIssues = lintMirrorText(punctuationRaw);
+    expect(rawIssues.map((i) => `${i.rule}:${i.match}`)).toEqual(
+      expect.arrayContaining([
+        "f5.mention:@alice",
+        "f5.mention:@bob",
+        "f5.cross-ref:SHRINCS/libshrincs#7",
+        "f5.cross-ref:SHRINCS/libshrincs@deadbeef1234",
+        "f5.upstream-url:https://www.github.com/SHRINCS/libshrincs/pull/4",
+      ]),
+    );
+    // Email address must NOT be flagged as @mention
+    expect(rawIssues.some((i) => i.match === "@shrincs")).toBe(false);
+
+    const sanitizedPunct = sanitizeMirrorOutbound(punctuationRaw);
+    expect(sanitizedPunct).toContain("**`@alice`**");
+    expect(sanitizedPunct).toContain("[`@bob`]");
+    expect(sanitizedPunct).toContain("`SHRINCS/libshrincs#7`");
+    expect(sanitizedPunct).toContain("`SHRINCS/libshrincs@deadbeef1234`");
+    expect(sanitizedPunct).toContain("`https://www.github.com/SHRINCS/libshrincs/pull/4`");
+    expect(sanitizedPunct).toContain("ops+mirror@shrincs.review");
+    expect(lintMirrorText(sanitizedPunct)).toEqual([]);
+  });
 });

@@ -136,9 +136,16 @@ export interface MirrorLintIssue {
 }
 
 const EXTERNAL_GH_LINK_RE =
-  /https?:\/\/github\.com\/(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull|pulls|discussions|commit|commits)\b[^\s)\]`"']*/gi;
-const BARE_MENTION_RE = /(^|[\s(])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\b/g;
-const CROSS_REF_RE = /(^|[\s(])(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/gi;
+  /https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull|pulls|discussions|commit|commits)\b(?:[^\s)\]`"'<>]*[^\s)\]`"'<>.,;:!?])?/gi;
+const EXTERNAL_GH_MD_LINK_RE =
+  /\[([^\]]+)\]\((https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls|discussions|commit|commits)[^)\s]*)\)/gi;
+const BARE_MENTION_RE = /(?<![A-Za-z0-9_/-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\/[A-Za-z0-9_.-]+)?)\b/g;
+const CROSS_REF_RE = /(?<![A-Za-z0-9_/-])(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/gi;
+const COMMIT_REF_RE = /(?<![A-Za-z0-9_/-])(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{7,40})\b/gi;
+const SANITIZE_COMBINED_RE = new RegExp(
+  [EXTERNAL_GH_LINK_RE.source, COMMIT_REF_RE.source, CROSS_REF_RE.source, BARE_MENTION_RE.source].join("|"),
+  "gi",
+);
 
 const JARGON_PATTERNS: ReadonlyArray<{ re: RegExp; label: string }> = [
   { re: /\bREQ-\d{3,}\b/g, label: "internal requirement code (REQ-*)" },
@@ -152,37 +159,169 @@ const JARGON_PATTERNS: ReadonlyArray<{ re: RegExp; label: string }> = [
   { re: /\bnull-result graveyard\b/gi, label: "internal swarm jargon (graveyard)" },
 ];
 
+interface MarkdownSegment {
+  text: string;
+  isCode: boolean;
+}
+
+const FENCE_OPEN_RE = /^(?: {0,3}(?:> ?)*) {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^(?: {0,3}(?:> ?)*) {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * Scan inline CommonMark/GFM code spans (§6.1) within a non-fenced text chunk.
+ * Matches exact backtick-run lengths (`N` opening backticks require an exact run of `N` closing backticks
+ * within the same paragraph); unmatched backtick runs remain plain text.
+ */
+function scanInlineCodeSpans(chunk: string, out: MarkdownSegment[]): void {
+  let plainStart = 0;
+  let i = 0;
+  while (i < chunk.length) {
+    if (chunk[i] === "\\" && i + 1 < chunk.length && chunk[i + 1] === "`") {
+      i += 2;
+      continue;
+    }
+    if (chunk[i] !== "`") {
+      i++;
+      continue;
+    }
+    let runLen = 0;
+    while (i + runLen < chunk.length && chunk[i + runLen] === "`") runLen++;
+
+    // Search forward for an exact closing run of `runLen` backticks before a blank line (paragraph break).
+    let j = i + runLen;
+    let matchedEnd = -1;
+    while (j < chunk.length) {
+      if (chunk[j] === "\n") {
+        let k = j + 1;
+        while (k < chunk.length && (chunk[k] === " " || chunk[k] === "\t" || chunk[k] === "\r")) k++;
+        if (k < chunk.length && chunk[k] === "\n") break;
+        j++;
+        continue;
+      }
+      if (chunk[j] === "`") {
+        let closeLen = 0;
+        while (j + closeLen < chunk.length && chunk[j + closeLen] === "`") closeLen++;
+        if (closeLen === runLen) {
+          matchedEnd = j + closeLen;
+          break;
+        }
+        j += closeLen;
+        continue;
+      }
+      j++;
+    }
+
+    if (matchedEnd !== -1) {
+      if (i > plainStart) out.push({ text: chunk.slice(plainStart, i), isCode: false });
+      out.push({ text: chunk.slice(i, matchedEnd), isCode: true });
+      i = matchedEnd;
+      plainStart = matchedEnd;
+    } else {
+      i += runLen;
+    }
+  }
+  if (plainStart < chunk.length) {
+    out.push({ text: chunk.slice(plainStart), isCode: false });
+  }
+}
+
+/**
+ * Partition Markdown into CommonMark/GFM code blocks/spans (`isCode: true`) and live prose (`isCode: false`),
+ * handling both backtick and tilde fenced code blocks (§4.5) and arbitrary-length backtick inline code spans (§6.1).
+ */
+function tokenizeMarkdownCode(md: string): MarkdownSegment[] {
+  const out: MarkdownSegment[] = [];
+  const lineRe = /[^\n]*(?:\n|$)/g;
+  let plainBuf = "";
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  let fenceBuf = "";
+
+  const flushPlain = () => {
+    if (plainBuf) {
+      scanInlineCodeSpans(plainBuf, out);
+      plainBuf = "";
+    }
+  };
+
+  let m: RegExpExecArray | null;
+  while ((m = lineRe.exec(md)) !== null) {
+    const rawLine = m[0];
+    if (rawLine.length === 0) break;
+    const strippedLine = rawLine.replace(/\r?\n$/, "");
+
+    if (fenceChar !== null) {
+      fenceBuf += rawLine;
+      const closeMatch = FENCE_CLOSE_RE.exec(strippedLine);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        out.push({ text: fenceBuf, isCode: true });
+        fenceChar = null;
+        fenceLen = 0;
+        fenceBuf = "";
+      }
+      continue;
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(strippedLine);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? "";
+      // Per CommonMark §4.5, info strings for backtick code fences cannot contain backtick characters.
+      if (marker[0] === "~" || !info.includes("`")) {
+        flushPlain();
+        fenceChar = marker[0] as "`" | "~";
+        fenceLen = marker.length;
+        fenceBuf = rawLine;
+        continue;
+      }
+    }
+
+    plainBuf += rawLine;
+  }
+
+  if (fenceChar !== null && fenceBuf) {
+    out.push({ text: fenceBuf, isCode: true });
+  }
+  flushPlain();
+  return out;
+}
+
 /**
  * Strip inline code spans and fenced code blocks before linting for clickable links / mentions.
  */
 function stripCodeSpans(md: string): string {
-  return md
-    .replace(/```[\s\S]*?```/g, (m) => " ".repeat(m.length))
-    .replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
+  return tokenizeMarkdownCode(md)
+    .map((seg) => (seg.isCode ? " ".repeat(seg.text.length) : seg.text))
+    .join("");
 }
 
 /**
  * Sanitize external GitHub notifications (F5) in prose before posting to a clean mirror repo:
- * - wraps external GitHub issue/PR/commit/discussion URLs in backticks so GitHub never creates upstream backlinks,
+ * - wraps external GitHub issue/PR/commit/discussion URLs (including `www.github.com`) in backticks so GitHub never creates upstream backlinks,
  * - defangs bare `@username` mentions to `` `@username` `` so upstream authors are never pinged,
- * - wraps external `owner/repo#123` references in backticks.
+ * - wraps external `owner/repo#123` and `owner/repo@<sha>` references in backticks.
  */
 export function sanitizeMirrorOutbound(md: string): string {
-  // Preserve fenced code blocks and inline code spans untouched.
-  const parts = md.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
-  return parts
-    .map((part, idx) => {
-      if (idx % 2 === 1) return part;
-      let out = part;
-      // Wrap clickable external issue/PR/commit URLs in backticks (and unwrap markdown `[label](url)` around them).
-      out = out.replace(
-        /\[([^\]]+)\]\((https?:\/\/github\.com\/(?!shrincsnet\/)[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls|discussions|commit|commits)[^)\s]*)\)/gi,
-        (_m, label: string, url: string) => `${label} (\`${url}\`)`,
-      );
-      out = out.replace(new RegExp(`(?<!\`)${EXTERNAL_GH_LINK_RE.source}`, "gi"), (url) => `\`${url}\``);
-      out = out.replace(CROSS_REF_RE, (_m, lead: string, repo: string, num: string) => `${lead}\`${repo}#${num}\``);
-      out = out.replace(BARE_MENTION_RE, (_m, lead: string, user: string) => `${lead}\`@${user}\``);
-      return out;
+  // Pass 1: unwrap external GitHub markdown links `[label](url)` in plain prose so `url` becomes a code span
+  // while `label` stays eligible for mention/cross-ref sanitization in Pass 2.
+  const unwrapped = tokenizeMarkdownCode(md)
+    .map((seg) =>
+      seg.isCode
+        ? seg.text
+        : seg.text.replace(EXTERNAL_GH_MD_LINK_RE, (_m, label: string, url: string) => `${label} (\`${url}\`)`),
+    )
+    .join("");
+
+  // Pass 2: wrap bare URLs, commit refs, issue/PR cross-refs, and @mentions in plain prose.
+  return tokenizeMarkdownCode(unwrapped)
+    .map((seg) => {
+      if (seg.isCode) return seg.text;
+      SANITIZE_COMBINED_RE.lastIndex = 0;
+      if (!SANITIZE_COMBINED_RE.test(seg.text)) return seg.text;
+      // Escape any unclosed stray backticks in this plain segment so newly inserted code spans cannot desync.
+      const safe = seg.text.replace(/(?<!\\)`/g, "\\`");
+      SANITIZE_COMBINED_RE.lastIndex = 0;
+      return safe.replace(SANITIZE_COMBINED_RE, (match) => `\`${match}\``);
     })
     .join("");
 }
@@ -205,14 +344,21 @@ export function lintMirrorText(md: string): MirrorLintIssue[] {
   for (const m of plain.matchAll(CROSS_REF_RE)) {
     issues.push({
       rule: "f5.cross-ref",
-      match: `${m[2]}#${m[3]}`,
+      match: `${m[1]}#${m[2]}`,
       message: "Bare external owner/repo#N cross-reference would create an upstream backlink; wrap it in backticks.",
+    });
+  }
+  for (const m of plain.matchAll(COMMIT_REF_RE)) {
+    issues.push({
+      rule: "f5.cross-ref",
+      match: `${m[1]}@${m[2]}`,
+      message: "Bare external owner/repo@sha commit reference would create an upstream backlink; wrap it in backticks.",
     });
   }
   for (const m of plain.matchAll(BARE_MENTION_RE)) {
     issues.push({
       rule: "f5.mention",
-      match: `@${m[2]}`,
+      match: `@${m[1]}`,
       message: "Bare @mention would send an unsolicited GitHub notification; wrap it in backticks.",
     });
   }

@@ -1,5 +1,15 @@
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { MirrorsConfig } from "../../../checker/src/mirrors.ts";
+import {
+  filterTrustedOpenMirrorItems,
+  gitHubAuthEnv as proposalsGitHubAuthEnv,
+  resolveMirrorCacheBase as proposalsCacheBase,
+} from "../../../scripts/ops/mirror-proposals.ts";
+import { gitHubAuthEnv as syncGitHubAuthEnv } from "../../../scripts/ops/mirror-sync.ts";
+import { createGitHubMirrorAdapter } from "../src/runtime.ts";
 import { loadMirrorSyncStatus, persistMirrorSyncState, type DdbAttributeValue, type DdbStateClient } from "../src/state.ts";
 import { runMirrorSyncCycle, type MirrorGitHubAdapter } from "../src/sync.ts";
 
@@ -369,5 +379,214 @@ describe("mirror-worker clean sync & F5/jargon-gated publisher", () => {
     });
     expect(loaded.recentRuns).toHaveLength(1);
     expect(loaded.recentRuns[0]!.trigger).toBe("eventbridge.6h");
+  });
+
+  it("filters listPublishedFindingIds and ensureWelcomeIssue strictly to mirror bot items and same-repo PRs (SEC-13)", async () => {
+    const mirrorRepo = "shrincsnet/review-libshrincs";
+    const createdIssues: Array<{ title: string; body: string }> = [];
+    const patchedIssues: Array<{ url: string; body: unknown }> = [];
+
+    const adapter = createGitHubMirrorAdapter({
+      getToken: async () => "ghs_test_token",
+      fetchFn: (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes(`/repos/${mirrorRepo}/issues?state=open&per_page=30`)) {
+          return new Response(
+            JSON.stringify([
+              // Spoofed welcome issue opened by external user
+              { number: 1, title: "Start Here: How to Browse Findings & Give Feedback", body: "evil", user: { login: "attacker" } },
+              // Spoofed PR with same title opened by bot (not an issue)
+              {
+                number: 2,
+                title: "Start Here: How to Browse Findings & Give Feedback",
+                body: "pr",
+                user: { login: "shrincs-mirror-bot[bot]" },
+                pull_request: { url: "..." },
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && url.endsWith(`/repos/${mirrorRepo}/issues`)) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as { title: string; body: string };
+          createdIssues.push(parsed);
+          return new Response(JSON.stringify({ number: 3, html_url: `https://github.com/${mirrorRepo}/issues/3` }), { status: 201 });
+        }
+        if (method === "PATCH" && url.includes(`/repos/${mirrorRepo}/issues/`)) {
+          patchedIssues.push({ url, body: JSON.parse(String(init?.body ?? "{}")) });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (method === "GET" && url.includes(`/repos/${mirrorRepo}/issues?state=all`)) {
+          return new Response(
+            JSON.stringify([
+              // Legit bot issue
+              {
+                number: 10,
+                title: "Legit finding",
+                state: "open",
+                html_url: `https://github.com/${mirrorRepo}/issues/10`,
+                user: { login: "shrincs-mirror-bot[bot]" },
+                body: "<!-- shrincs-finding-id: FND-000010 -->",
+                labels: [{ name: "severity: high" }],
+              },
+              // Attacker-opened issue trying to suppress FND-000011 and outrank FND-000010 via PR
+              {
+                number: 11,
+                title: "Attacker suppression issue",
+                state: "open",
+                html_url: `https://github.com/${mirrorRepo}/issues/11`,
+                user: { login: "external-attacker" },
+                body: "<!-- shrincs-finding-id: FND-000011 -->",
+              },
+              // Attacker fork PR trying to hijack FND-000010
+              {
+                number: 12,
+                title: "Attacker fork PR",
+                state: "open",
+                html_url: `https://github.com/${mirrorRepo}/pull/12`,
+                user: { login: "external-attacker" },
+                pull_request: { url: "..." },
+                body: "<!-- shrincs-finding-id: FND-000010 -->",
+              },
+              // Same-repo bot PR (valid)
+              {
+                number: 13,
+                title: "Bot fix PR",
+                state: "open",
+                html_url: `https://github.com/${mirrorRepo}/pull/13`,
+                user: { login: "shrincs-mirror-bot[bot]" },
+                pull_request: { url: "..." },
+                body: "<!-- shrincs-finding-id: FND-000013 -->",
+              },
+              // Foreign-fork PR even if authored by bot login (must be rejected)
+              {
+                number: 14,
+                title: "Foreign fork PR",
+                state: "open",
+                html_url: `https://github.com/${mirrorRepo}/pull/14`,
+                user: { login: "shrincs-mirror-bot[bot]" },
+                pull_request: { url: "..." },
+                body: "<!-- shrincs-finding-id: FND-000014 -->",
+              },
+              // Closed bot issue closed by spoofed username containing substring shrincs-mirror-bot
+              {
+                number: 15,
+                title: "Closed by spoofed user",
+                state: "closed",
+                html_url: `https://github.com/${mirrorRepo}/issues/15`,
+                user: { login: "shrincs-mirror-bot[bot]" },
+                closed_by: { login: "evil-shrincs-mirror-bot" },
+                body: "<!-- shrincs-finding-id: FND-000015 -->",
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (method === "GET" && url.includes(`/repos/${mirrorRepo}/pulls?state=all`)) {
+          return new Response(
+            JSON.stringify([
+              { number: 13, user: { login: "shrincs-mirror-bot[bot]" }, head: { repo: { full_name: mirrorRepo } } },
+              { number: 14, user: { login: "shrincs-mirror-bot[bot]" }, head: { repo: { full_name: "attacker/review-libshrincs" } } },
+            ]),
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      }) as typeof fetch,
+    });
+
+    // Welcome issue must ignore attacker's issue #1 and bot PR #2, creating a clean bot-authored issue #3
+    const welcome = await adapter.ensureWelcomeIssue(mirrorRepo, "Start Here: How to Browse Findings & Give Feedback", "clean body");
+    expect(welcome).toEqual({ number: 3, created: true });
+    expect(createdIssues).toHaveLength(1);
+    expect(patchedIssues).toHaveLength(0);
+
+    // listPublishedFindingIds must only keep bot issues (#10, #15) and same-repo bot PR (#13)
+    const published = await adapter.listPublishedFindingIds(mirrorRepo);
+    expect([...published.keys()].sort()).toEqual(["FND-000010", "FND-000013", "FND-000015"]);
+    expect(published.get("FND-000010")?.number).toBe(10);
+    expect(published.get("FND-000010")?.kind).toBe("issue");
+    expect(published.get("FND-000013")?.number).toBe(13);
+    expect(published.get("FND-000013")?.kind).toBe("fix-pr");
+    expect(published.get("FND-000015")?.closedByBot).toBe(false);
+  });
+
+  it("filters mirror-proposals open items to bot-authored + same-repo PRs and keeps git creds & caches secure (SEC-13, SEC-40c)", () => {
+    const mirrorRepo = "shrincsnet/review-libshrincs";
+    const items = filterTrustedOpenMirrorItems(
+      mirrorRepo,
+      [
+        {
+          number: 1,
+          title: "Bot decision",
+          state: "open",
+          html_url: `https://github.com/${mirrorRepo}/issues/1`,
+          user: { login: "shrincs-mirror-bot[bot]" },
+          body: "<!-- shrincs-finding-id: FND-000101 -->\n<!-- shrincs-proposal-slug: decision/test -->",
+          labels: [{ name: "type: design-decision" }],
+        },
+        {
+          number: 2,
+          title: "Attacker issue",
+          state: "open",
+          html_url: `https://github.com/${mirrorRepo}/issues/2`,
+          user: { login: "public-attacker" },
+          body: "<!-- shrincs-finding-id: FND-000102 -->\n<!-- shrincs-proposal-slug: proposal/poison -->",
+        },
+        {
+          number: 3,
+          title: "Bot same-repo PR",
+          state: "open",
+          html_url: `https://github.com/${mirrorRepo}/pull/3`,
+          user: { login: "shrincs-mirror-bot[bot]" },
+          pull_request: { url: "..." },
+          body: "<!-- shrincs-finding-id: FND-000103 -->\n<!-- shrincs-proposal-slug: proposal/fix-ok -->",
+        },
+        {
+          number: 4,
+          title: "Foreign fork PR",
+          state: "open",
+          html_url: `https://github.com/${mirrorRepo}/pull/4`,
+          user: { login: "shrincs-mirror-bot[bot]" },
+          pull_request: { url: "..." },
+          body: "<!-- shrincs-finding-id: FND-000104 -->\n<!-- shrincs-proposal-slug: proposal/fork-poison -->",
+        },
+      ],
+      new Map([
+        [3, { number: 3, user: { login: "shrincs-mirror-bot[bot]" }, head: { repo: { full_name: mirrorRepo } } }],
+        [4, { number: 4, user: { login: "shrincs-mirror-bot[bot]" }, head: { repo: { full_name: "evil/review-libshrincs" } } }],
+      ]),
+    );
+    expect(items.map((it) => it.number)).toEqual([1, 3]);
+
+    // Verify GIT_CONFIG_* extraheader encoding matches infra/train/src/github.ts
+    const expectedBasic = Buffer.from("x-access-token:ghs_secret123").toString("base64");
+    for (const auth of [proposalsGitHubAuthEnv("ghs_secret123"), syncGitHubAuthEnv("ghs_secret123")]) {
+      expect(auth).toEqual({
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${expectedBasic}`,
+      });
+    }
+
+    // Verify private 0700 cache base under XDG_CACHE_HOME
+    const xdgRoot = mkdtempSync(join(tmpdir(), "shrincs-xdg-test-"));
+    try {
+      const cacheBase = proposalsCacheBase({ XDG_CACHE_HOME: xdgRoot });
+      expect(cacheBase).toBe(join(xdgRoot, "shrincs-mirror"));
+      expect(statSync(cacheBase).mode & 0o777).toBe(0o700);
+    } finally {
+      rmSync(xdgRoot, { recursive: true, force: true });
+    }
+
+    // Static regression check: none of the ops mirror scripts embed tokens in git URLs or write predictable /dev/shm/*.json files
+    const repoRoot = resolve(import.meta.dirname, "..", "..", "..");
+    for (const rel of ["scripts/ops/mirror-sync.ts", "scripts/ops/mirror-proposals.ts", "scripts/ops/mirror-onboard.ts"]) {
+      const src = readFileSync(join(repoRoot, rel), "utf8");
+      expect(src).not.toMatch(/https:\/\/x-access-token:/);
+      expect(src).not.toMatch(/\/dev\/shm\/(?:broker|prop-broker|onboard-broker)-/);
+      expect(src).not.toMatch(/["']\/tmp\/shrincs-/);
+    }
   });
 });
