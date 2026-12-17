@@ -203,7 +203,6 @@ pub struct Live<'a> {
     pub entry: &'a Entry,
     pub state: Option<&'a str>,
     pub severity: Option<&'a str>,
-    at: u32,
 }
 
 impl std::ops::Deref for Live<'_> {
@@ -216,10 +215,10 @@ impl std::ops::Deref for Live<'_> {
 impl Corpus {
     fn at(&self, i: u32) -> Live<'_> {
         match self.base.entries.get(i as usize) {
-            Some(entry) => Live { entry, state: self.live[i as usize].0.as_deref(), severity: self.live[i as usize].1.as_deref(), at: i },
+            Some(entry) => Live { entry, state: self.live[i as usize].0.as_deref(), severity: self.live[i as usize].1.as_deref() },
             None => {
                 let entry = &self.derived[i as usize - self.base.entries.len()];
-                Live { entry, state: entry.state.as_deref(), severity: entry.severity.as_deref(), at: i }
+                Live { entry, state: entry.state.as_deref(), severity: entry.severity.as_deref() }
             }
         }
     }
@@ -508,7 +507,7 @@ pub fn designation_generation(app: &App) -> u64 {
 /// Lightweight O(1) stamp of designations state without full-row materialization, sorting, or SHA-256 hashing (ADR 0035).
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct DesignationVersion {
-    gen: u64,
+    generation: u64,
     audit_seq: i64,
     count: i64,
     latest: String,
@@ -516,7 +515,7 @@ struct DesignationVersion {
 }
 
 fn designation_version(ctx: &Ctx) -> Res<DesignationVersion> {
-    let gen = designation_generation(&ctx.app);
+    let generation = designation_generation(&ctx.app);
     // Four O(log N) covering-index rightmost seeks on `audit_op_seq`.
     let audit_seq = ctx.db.get::<i64>(
         "SELECT MAX(s) FROM (
@@ -545,7 +544,7 @@ fn designation_version(ctx: &Ctx) -> Res<DesignationVersion> {
          FROM designations",
         [],
     )?.unwrap_or((0, String::new(), 0));
-    Ok(DesignationVersion { gen, audit_seq, count, latest, checksum })
+    Ok(DesignationVersion { generation, audit_seq, count, latest, checksum })
 }
 
 /// Maximum number of changed finding designations patched incrementally before falling back to a full rebuild.
@@ -580,7 +579,7 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
         let c = if let Some(prev) = prev {
             match try_patch_corpus(ctx, repo, &prev)? {
                 PatchOutcome::Unchanged => prev,
-                PatchOutcome::Patched(patched) => Arc::new(patched),
+                PatchOutcome::Patched(patched) => Arc::new(*patched),
                 PatchOutcome::FullRebuild => {
                     let c = Arc::new(build(ctx, Some(repo))?);
                     c.warm();
@@ -599,7 +598,7 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
 
 enum PatchOutcome {
     Unchanged,
-    Patched(Corpus),
+    Patched(Box<Corpus>),
     FullRebuild,
 }
 
@@ -725,7 +724,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         (atlas, Arc::new(OnceLock::new()), now_ms)
     };
 
-    Ok(PatchOutcome::Patched(Corpus {
+    Ok(PatchOutcome::Patched(Box::new(Corpus {
         base: prev.base.clone(),
         live,
         derived,
@@ -745,7 +744,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         baseline_current: prev.baseline_current.clone(),
         built_at: ctx.now_iso(),
         derived_related: OnceLock::new(),
-    }))
+    })))
 }
 
 /// Resolve only the tasks touching a finding web's anchors. Lease state can change between imports, so keep this projection
@@ -887,10 +886,11 @@ fn build_static(policy: &Policy, repo: Option<&RepoContent>) -> StaticCorpus {
     let mut lower_dups: Vec<(String, u32)> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let lower = e.id.to_lowercase();
-        if lower_index.contains_key(&lower) {
-            lower_dups.push((lower, i as u32));
-        } else {
-            lower_index.insert(lower, i as u32);
+        match lower_index.entry(lower) {
+            std::collections::hash_map::Entry::Occupied(taken) => lower_dups.push((taken.key().clone(), i as u32)),
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(i as u32);
+            }
         }
     }
     StaticCorpus {

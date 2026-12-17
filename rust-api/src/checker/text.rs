@@ -27,7 +27,8 @@ pub fn has_word(lower: &str, tok: &str) -> bool {
 }
 
 /// Calls `f` with each run of ASCII letters and digits in lowercased text: the only words `has_word` can find for an ASCII token.
-pub fn ascii_runs(lower: &str, mut f: impl FnMut(&[u8])) {
+/// Each run borrows from `lower`, so a caller may keep the runs it is given.
+pub fn ascii_runs<'a>(lower: &'a str, mut f: impl FnMut(&'a [u8])) {
     for run in lower.as_bytes().split(|b| !word(*b)) {
         if !run.is_empty() {
             f(run);
