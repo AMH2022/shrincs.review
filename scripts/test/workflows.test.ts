@@ -265,7 +265,16 @@ describe("workflow files", () => {
     expect(Object.keys(on).sort()).toEqual(["push", "schedule", "workflow_dispatch"]);
     expect(on.push!.branches).toEqual(["main"]);
     // Record pushes do not rebuild the site; the schedule and every other push do.
-    expect((on.push as { "paths-ignore"?: string[] })["paths-ignore"]).toEqual(["graveyard/**", "reviews/**", "findings/**", "graph/**"]);
+    expect((on.push as { "paths-ignore"?: string[] })["paths-ignore"]).toEqual([
+      "graveyard/**",
+      "reviews/**",
+      "findings/**",
+      "graph/**",
+      "tasks/**",
+      "leads/**",
+      "decisions/**",
+      "coverage/**",
+    ]);
     expect(wf.on).toMatchObject({ schedule: [{ cron: "3,13,23,33,43,53 * * * *" }] });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
     for (const id of ["build", "site-publish"]) {

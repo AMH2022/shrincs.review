@@ -17,11 +17,9 @@ export interface ExportFile {
 }
 
 function file(name: string, description: string, data: unknown[]): ExportFile {
+  // Keep volatile snapshot metadata in content-manifest.json only so unchanged shards retain stable SHA-256 filenames.
   const payload = {
     name,
-    generated_from_snapshot: snapshotTime,
-    ledger_entry_count: snapshotLedgerEntryCount(snapshot),
-    ledger_max_seq: snapshotLedgerMaxSeq(snapshot),
     records: data,
   };
   const body = `${data.length > 2000 ? JSON.stringify(payload) : JSON.stringify(payload, null, 1)}\n`;

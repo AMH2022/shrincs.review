@@ -20,7 +20,7 @@ export const MAX_BUNDLE_BYTES = 1024 * 1024;
 /** Preserve the asset cache for small edits. CloudFront's 1,000 free invalidation paths are per month, not per publish. */
 export const MAX_INVALIDATION_PATHS = 10;
 /** Bounded concurrency for parallel S3 PutObject uploads so large static builds stay well within Lambda's 300 s timeout. */
-export const PUT_CONCURRENCY = 24;
+export const PUT_CONCURRENCY = 48;
 
 export interface ReleaseAsset {
   id: number;
@@ -146,8 +146,10 @@ export function contentType(path: string): string {
 }
 
 export const isHtml = (path: string) => /\.html?$/i.test(path);
-/** Astro writes content-hashed bundles under `_astro/`; their names change whenever their bytes do. */
-export const isHashedAsset = (path: string) => path.startsWith("_astro/");
+const HASHED_CONTENT_EXPORT_RE = /^data\/content\/[0-9a-f]{64}\.json$/;
+/** Content-hashed assets whose filenames change whenever their bytes do (`_astro/*` bundles and `data/content/<sha256>.json` exports). */
+export const isHashedAsset = (path: string) =>
+  path.startsWith("_astro/") || HASHED_CONTENT_EXPORT_RE.test(path);
 /** The two unversioned mirrors of protocol/protocol.txt; their URL bytes must change as soon as a release changes them. */
 export const isProtocolMirror = (path: string) => path === "protocol.txt" || path === "swarm/protocol.txt";
 
@@ -334,9 +336,17 @@ function* run(
   const uploaded = assets.length + htmlFiles.length;
 
   // Stale objects last. Never the deployer's own namespace, never outside the prefix.
+  // When state.json exists, diff its recorded file map in memory instead of listing 100k+ S3 keys every run.
+  // Only fall back to a full paginated S3 list on cold bootstrap when no prior state exists.
   const reserved = `${prefix}${RESERVED_TOP}/`;
-  const existing = yield* port(() => deps.store.list(prefix));
-  const stale = existing.filter((k) => k.startsWith(prefix) && !k.startsWith(reserved) && !Object.hasOwn(next, k.slice(prefix.length)));
+  const stale = state?.files
+    ? Object.keys(state.files)
+        .filter((rel) => !Object.hasOwn(next, rel))
+        .map((rel) => `${prefix}${rel}`)
+        .filter((k) => k.startsWith(prefix) && !k.startsWith(reserved))
+    : (yield* port(() => deps.store.list(prefix))).filter(
+        (k) => k.startsWith(prefix) && !k.startsWith(reserved) && !Object.hasOwn(next, k.slice(prefix.length)),
+      );
   if (stale.length) yield* port(() => deps.store.delete(stale));
 
   // Snapshot-only refreshes can wait for the 60 s HTML and protocol-mirror TTL. Avoid purging the whole CDN every ten minutes.
@@ -351,7 +361,7 @@ function* run(
   }
 
   const newState: DeployState = { sha: pointer.sha, run_id: pointer.run_id, digest, deployed_at: now().toISOString(), signed_at: verified.signedAt.toISOString(), files: next };
-  yield* port(() => deps.store.putState(stateKey, `${JSON.stringify(newState, null, 2)}\n`, prev?.etag));
+  yield* port(() => deps.store.putState(stateKey, `${JSON.stringify(newState)}\n`, prev?.etag));
   log("deployed", { sha: pointer.sha, uploaded, deleted: stale.length, invalidated: paths.length });
   return { outcome: "deployed", sha: pointer.sha, uploaded, deleted: stale.length, invalidated: paths.length };
 }

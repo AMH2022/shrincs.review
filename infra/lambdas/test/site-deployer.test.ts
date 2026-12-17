@@ -6,7 +6,7 @@ import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import * as d from "../site-deployer/der.ts";
 import { FULCIO, GITHUB_ACTIONS_ISSUER, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1, certExtensions, loadTrustedRoots, pae, verifyAttestation, verifyInclusionProof, type InclusionProof, type TrustedRoot } from "../site-deployer/attestation.ts";
-import { BUNDLE_ASSET, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, contentType, deploy, htmlPaths, parsePointer, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
+import { BUNDLE_ASSET, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, contentType, deploy, htmlPaths, isHashedAsset, parsePointer, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
 import { DEFAULT_LIMITS, makeTar, safePath, untarGz } from "../site-deployer/untar.ts";
 import { DEFAULTS, OPTIONAL_ENV, REQUIRED_ENV, handler, loadBundledRoots, loadConfig, makeSiteDeployer, readCapped, storePort, uploadPhase } from "../site-deployer/main.ts";
 import { makeLogger } from "../lib/env.ts";
@@ -710,15 +710,16 @@ describe("deploy", () => {
 
   it("uploads assets and HTML in parallel bounded by PUT_CONCURRENCY while keeping all assets before HTML", async () => {
     const s = setup();
+    const count = PUT_CONCURRENCY + 16;
     const files: Record<string, string> = {};
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < count; i++) {
       files[`_astro/chunk-${i}.js`] = `console.log(${i});`;
       files[`pages/p-${i}.html`] = `<p>${i}</p>`;
     }
     s.github.publish({ sha: SHA1, runId: 4242, files });
     let inFlight = 0;
     let maxInFlight = 0;
-    let assetsPending = 40;
+    let assetsPending = count;
     let htmlStartedWhileAssetsPending = false;
     const origPut = s.store.put.bind(s.store);
     s.store.put = async (o) => {
@@ -731,11 +732,11 @@ describe("deploy", () => {
       if (!o.key.endsWith(".html")) assetsPending--;
     };
     const r = await deploy(CFG, s.deps, now);
-    expect(r).toMatchObject({ outcome: "deployed", uploaded: 80 });
+    expect(r).toMatchObject({ outcome: "deployed", uploaded: count * 2 });
     expect(htmlStartedWhileAssetsPending).toBe(false);
     expect(maxInFlight).toBeGreaterThan(1);
     expect(maxInFlight).toBeLessThanOrEqual(PUT_CONCURRENCY);
-    expect(PUT_CONCURRENCY).toBe(24);
+    expect(PUT_CONCURRENCY).toBe(48);
   });
 
   it("drains started puts on asset failure and skips queued assets, HTML, cleanup and publication", async () => {
@@ -839,6 +840,52 @@ describe("deploy", () => {
     expect(batches).toEqual([["site/a.html", "site/b.html"]]);
     expect(mem.objects.size).toBe(0);
   });
+
+  it("diffs stale keys from state.files without listing S3 on incremental deploys and writes compact state.json", async () => {
+    const s = setup();
+    let listCalls = 0;
+    const origList = s.store.list.bind(s.store);
+    s.store.list = async (prefix) => {
+      listCalls++;
+      return origList(prefix);
+    };
+    // Cold bootstrap (no state.json): lists S3 once to clean pre-existing orphans.
+    s.store.objects.set("site/orphan.html", { body: Buffer.from("orphan"), etag: "o1" });
+    s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1 });
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", sha: SHA1, uploaded: 5, deleted: 1 });
+    expect(listCalls).toBe(1);
+
+    // State file is compact single-line JSON (no pretty-print indentation).
+    const rawState = Buffer.from(s.store.objects.get("site/_deploy/state.json")!.body).toString("utf8");
+    expect(rawState.endsWith("\n")).toBe(true);
+    expect(rawState.slice(0, -1)).not.toContain("\n");
+    expect(JSON.parse(rawState)).toMatchObject({ sha: SHA1, run_id: 4242 });
+
+    // Incremental deploy (state.json present): must NOT call store.list at all, yet still deletes stale keys.
+    s.store.list = async () => {
+      throw new Error("store.list should not be called when state.files is present");
+    };
+    s.github.status[`${SHA1}...${SHA2}`] = "ahead";
+    s.github.publish({ sha: SHA2, runId: 4243, files: SITE_V2 });
+    const r2 = await deploy(CFG, s.deps, now);
+    expect(r2).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 2 });
+    expect(s.store.objects.has("site/old.html")).toBe(false);
+    expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(false);
+  });
+
+  it("storePort.list passes an unbounded limit (not 100k) for cold bootstrap pagination", async () => {
+    const mem = new MemoryObjectStore();
+    let observedLimit: number | undefined;
+    const origList = mem.list.bind(mem);
+    mem.list = async (bucket, prefix, limit) => {
+      observedLimit = limit;
+      return origList(bucket, prefix, limit);
+    };
+    await mem.put("b", "site/index.html", "hi");
+    const sp = storePort(mem, "b");
+    expect(await sp.list("site/")).toEqual(["site/index.html"]);
+    expect(observedLimit).toBe(Number.MAX_SAFE_INTEGER);
+  });
 });
 
 describe("helpers and configuration", () => {
@@ -846,6 +893,15 @@ describe("helpers and configuration", () => {
     expect(contentType("a/b.woff2")).toBe("font/woff2");
     expect(contentType("x.unknown")).toBe("application/octet-stream");
     expect(cacheControl("robots.txt")).toBe("public, max-age=300");
+    const hashedExport = `data/content/${"a".repeat(64)}.json`;
+    expect(isHashedAsset("_astro/app.Ab12Cd34.css")).toBe(true);
+    expect(isHashedAsset(hashedExport)).toBe(true);
+    expect(isHashedAsset("data/content-manifest.json")).toBe(false);
+    expect(isHashedAsset("data/content/not-a-hash.json")).toBe(false);
+    expect(isHashedAsset(`data/content/${"A".repeat(64)}.json`)).toBe(false);
+    expect(cacheControl(hashedExport)).toBe("public, max-age=31536000, immutable");
+    expect(cacheControl("data/content-manifest.json")).toBe("public, max-age=60, must-revalidate");
+    expect(cacheControl("data/content/not-a-hash.json")).toBe("public, max-age=300");
     expect(htmlPaths("404.html")).toEqual(["/404.html", "/404"]);
     expect(htmlPaths("nodes/n 1/index.html")).toEqual(["/nodes/n%201/", "/nodes/n%201", "/nodes/n%201/index.html"]);
   });

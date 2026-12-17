@@ -224,7 +224,7 @@ export function storePort(store: VersionedObjectStore, bucket: string): StorePor
       // Another deploy wrote the state in between: fail loudly; the next run starts from the new state.
       if (!ok) throw new Error(`site-deployer: ${key} changed during the deploy (concurrent run?)`);
     },
-    list: async (prefix) => (await store.list(bucket, prefix, 100_000)).map((o) => o.key),
+    list: async (prefix) => (await store.list(bucket, prefix, Number.MAX_SAFE_INTEGER)).map((o) => o.key),
     put: (o) => store.put(bucket, o.key, Buffer.from(o.body.buffer, o.body.byteOffset, o.body.byteLength), { contentType: o.contentType, cacheControl: o.cacheControl }),
     async delete(keys) {
       if (keys.length === 0) return;

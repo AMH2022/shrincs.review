@@ -17,16 +17,18 @@ import {
   type AskedQuestionView,
   type NodeEntry,
 } from "../../lib/data.ts";
-import { partitionShardedRoute, sampleAskedQuestions } from "../../lib/route-partition.ts";
+import { isPrimaryShard, partitionShardedRoute, sampleAskedQuestions } from "../../lib/route-partition.ts";
 
 type QuestionRouteProps =
   | { kind: "qst"; node: NodeEntry }
   | { kind: "ask"; asked: AskedQuestionView };
 
 export const getStaticPaths = (() => {
-  const qstPaths = [...nodeIndex.values()]
-    .filter((n) => n.id.startsWith("QST-"))
-    .map((node) => ({ params: { id: node.id }, props: { kind: "qst", node } as QuestionRouteProps }));
+  const qstPaths = isPrimaryShard()
+    ? [...nodeIndex.values()]
+        .filter((n) => n.id.startsWith("QST-"))
+        .map((node) => ({ params: { id: node.id }, props: { kind: "qst", node } as QuestionRouteProps }))
+    : [];
   const askPaths = partitionShardedRoute(askedQuestions, sampleAskedQuestions).map((asked) => ({
     params: { id: asked.q.id },
     props: { kind: "ask", asked } as QuestionRouteProps,

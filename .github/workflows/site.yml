@@ -44,6 +44,10 @@ on:
       - "reviews/**"
       - "findings/**"
       - "graph/**"
+      - "tasks/**"
+      - "leads/**"
+      - "decisions/**"
+      - "coverage/**"
   # Manual rebuild (e.g. after the SITE_ORIGIN variable changes at launch). Both jobs refuse any ref but main.
   workflow_dispatch:
   schedule:
