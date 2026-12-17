@@ -2,10 +2,11 @@
 //! `lineageTree`, `syntheticTaskLineageTree` and part 4 of checker/src/knowledge-web.ts ("Swarm-Awareness Finding Web").
 use super::{
     envelope::envelope, knowledge_web::{KnowledgeAtlas, LineageEdge, LiveRecordFact, TopicCluster, count_severity, empty_sev_counts, extract_themes, fact_severity, is_active_hold, is_in_review, is_open_task, newest_first, sev_order},
-    locus::{LocusInput, SUBLAYERS, Strata, classify_sublayer}, model::{SEVERITIES, STRATA, Stratum}, text::{locale_cmp, neutralize},
+    locus::{LocusInput, SUBLAYERS, Strata, classify_sublayer, strip_pin}, model::{SEVERITIES, STRATA, Stratum}, text::{locale_cmp, neutralize},
 };
 use crate::{context::Ctx, js, util::{Object, Res, sha256}};
 use indexmap::{IndexMap, IndexSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{borrow::Cow, cmp::Ordering, collections::{HashMap, HashSet}, sync::Arc};
 
@@ -111,6 +112,121 @@ pub fn synthetic_task_lineage_tree<'a>(atlas: &'a KnowledgeAtlas, task: &Synthet
 }
 
 // ---- the web of findings ------------------------------------------------------------------------------------------
+
+/// Inverted indexes over `KnowledgeAtlas::records` built lazily once per atlas/corpus,
+/// replacing the three O(N) `atlas.records.values()` scans in `build_finding_web` with O(|slice|) lookups.
+pub struct FindingWebIndex {
+    /// Eligible findings (`accepted` or `in-review`) indexed by target anchor (positions in `atlas.records`, ascending).
+    pub findings_by_target: FxHashMap<String, Vec<usize>>,
+    /// Eligible findings indexed by stratum (locus).
+    pub findings_by_stratum: FxHashMap<Stratum, Vec<usize>>,
+    /// Eligible findings indexed by sublayer (locus).
+    pub findings_by_sublayer: FxHashMap<String, Vec<usize>>,
+    /// Eligible findings indexed by pin key (stripped `PIN-R<n>-<key>` / `PIN-EXT-<key>`).
+    pub findings_by_pin_key: FxHashMap<String, Vec<usize>>,
+    /// Eligible findings indexed by topic ID.
+    pub findings_by_topic: FxHashMap<String, Vec<usize>>,
+    /// Active holds (`GRV-*`) indexed by target anchor.
+    pub holds_by_target: FxHashMap<String, Vec<usize>>,
+    /// Active holds (`GRV-*`) indexed by pinned file path.
+    pub holds_by_pin_path: FxHashMap<String, Vec<usize>>,
+    /// Active holds (`GRV-*`) indexed by pin key.
+    pub holds_by_pin_key: FxHashMap<String, Vec<usize>>,
+    /// Targets that have at least one `accepted` finding anywhere in the atlas.
+    pub accepted_targets: FxHashSet<String>,
+    /// Open-question candidates (`task`, `follow-up`, `question`, `lead`) indexed by target anchor.
+    pub questions_by_target: FxHashMap<String, Vec<usize>>,
+    /// Topic lookup by slug -> topic ID.
+    pub topic_by_slug: FxHashMap<String, String>,
+}
+
+fn push_idx(map: &mut FxHashMap<String, Vec<usize>>, key: &str, idx: usize) {
+    let list = map.entry(key.to_owned()).or_default();
+    if list.last() != Some(&idx) {
+        list.push(idx);
+    }
+}
+
+impl FindingWebIndex {
+    /// Build all inverted indexes in a single O(N) pass over `atlas.records` and `atlas.topics`.
+    pub fn build(atlas: &KnowledgeAtlas) -> FindingWebIndex {
+        let mut findings_by_target: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut findings_by_stratum: FxHashMap<Stratum, Vec<usize>> = FxHashMap::default();
+        let mut findings_by_sublayer: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut findings_by_pin_key: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut holds_by_target: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut holds_by_pin_path: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut holds_by_pin_key: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut accepted_targets: FxHashSet<String> = FxHashSet::default();
+        let mut questions_by_target: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+
+        for (idx, (_, r)) in atlas.records.iter().enumerate() {
+            if r.kind == "finding" {
+                let accepted = r.state == "accepted";
+                if accepted {
+                    accepted_targets.extend(r.targets.iter().cloned());
+                }
+                if accepted || is_in_review(&r.state) {
+                    findings_by_stratum.entry(r.stratum).or_default().push(idx);
+                    push_idx(&mut findings_by_sublayer, &r.sublayer, idx);
+                    for t in &r.targets {
+                        push_idx(&mut findings_by_target, t, idx);
+                        if t.starts_with("PIN-") {
+                            push_idx(&mut findings_by_pin_key, strip_pin(t), idx);
+                        }
+                    }
+                    for p in r.pin_refs() {
+                        if let Some(pin) = p.get("pin").and_then(Value::as_str).filter(|s| s.starts_with("PIN-")) {
+                            push_idx(&mut findings_by_pin_key, strip_pin(pin), idx);
+                        }
+                    }
+                }
+            }
+            if is_active_hold(r) {
+                for t in &r.targets {
+                    push_idx(&mut holds_by_target, t, idx);
+                    if t.starts_with("PIN-") {
+                        push_idx(&mut holds_by_pin_key, strip_pin(t), idx);
+                    }
+                }
+                for p in r.pin_paths.iter().flatten() {
+                    push_idx(&mut holds_by_pin_path, p, idx);
+                }
+                for p in r.pin_refs() {
+                    if let Some(pin) = p.get("pin").and_then(Value::as_str).filter(|s| s.starts_with("PIN-")) {
+                        push_idx(&mut holds_by_pin_key, strip_pin(pin), idx);
+                    }
+                }
+            }
+            if matches!(r.kind.as_str(), "task" | "follow-up" | "question" | "lead") {
+                for t in &r.targets {
+                    push_idx(&mut questions_by_target, t, idx);
+                }
+            }
+        }
+
+        let mut findings_by_topic: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut topic_by_slug: FxHashMap<String, String> = FxHashMap::default();
+        for t in atlas.topics.values() {
+            topic_by_slug.entry(t.slug.clone()).or_insert_with(|| t.id.clone());
+            let mut ids: Vec<usize> = t.finding_ids.iter().filter_map(|id| {
+                let idx = atlas.records.get_index_of(id)?;
+                let (_, r) = atlas.records.get_index(idx)?;
+                (r.kind == "finding" && (r.state == "accepted" || is_in_review(&r.state))).then_some(idx)
+            }).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if !ids.is_empty() {
+                findings_by_topic.insert(t.id.clone(), ids);
+            }
+        }
+
+        FindingWebIndex {
+            findings_by_target, findings_by_stratum, findings_by_sublayer, findings_by_pin_key, findings_by_topic,
+            holds_by_target, holds_by_pin_path, holds_by_pin_key, accepted_targets, questions_by_target, topic_by_slug,
+        }
+    }
+}
 
 pub fn is_sublayer(id: &str) -> bool {
     SUBLAYERS.iter().any(|s| s.id == id)
@@ -266,6 +382,15 @@ fn put(v: &mut Value, key: &str, text: Option<&str>) {
 ///
 /// The error is the message for the caller. `ctx` is for `envelope` only.
 pub fn build_finding_web(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: FindingWebOptions, boundary: &str) -> Result<Value, String> {
+    if let Some(index) = crate::mcp::corpus::cached_finding_web_index(ctx, atlas) {
+        return build_finding_web_with_index(ctx, atlas, &index, opts, boundary);
+    }
+    let index = FindingWebIndex::build(atlas);
+    build_finding_web_with_index(ctx, atlas, &index, opts, boundary)
+}
+
+/// Same as `build_finding_web`, using a pre-built `FindingWebIndex` so every lookup is O(|slice|) with zero full atlas scans.
+pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &FindingWebIndex, opts: FindingWebOptions, boundary: &str) -> Result<Value, String> {
     let [target, topic, sublayer, stratum] = [opts.target, opts.topic, opts.sublayer, opts.stratum].map(|s| s.filter(|s| !s.is_empty()));
     if target.or(topic).or(sublayer).or(stratum).is_none() {
         return Err("give target, topic, sublayer, or stratum".into());
@@ -299,7 +424,9 @@ pub fn build_finding_web(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: FindingWebOpti
     let mut matched_topic: Option<&TopicCluster> = None;
     let (mut scope_stratum, mut scope_sublayer) = (stratum, sublayer);
     if let Some(topic) = topic {
-        let t = atlas.topics.get(topic).or_else(|| atlas.topics.values().find(|t| t.slug == topic)).ok_or_else(|| format!("topic: unknown {topic}"))?;
+        let t = atlas.topics.get(topic)
+            .or_else(|| index.topic_by_slug.get(topic).and_then(|id| atlas.topics.get(id)))
+            .ok_or_else(|| format!("topic: unknown {topic}"))?;
         seeds.extend(t.anchors.iter().map(String::as_str));
         scope_stratum = scope_stratum.or(Some(t.stratum));
         scope_sublayer = scope_sublayer.or(Some(&t.sublayer));
@@ -345,22 +472,50 @@ pub fn build_finding_web(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: FindingWebOpti
         frontier = next;
     }
 
-    // 2. Gather matching findings across the region
+    // 2. Gather matching findings across the region using inverted indexes (O(|slice|), preserving atlas.records order)
     let eligible = |r: &LiveRecordFact| {
         r.kind == "finding" && (r.state == "accepted" || (opts.include_in_review && is_in_review(&r.state))) && fact_severity(r).max(0) >= min_severity
             && stratum.is_none_or(|s| r.stratum == s) && sublayer.is_none_or(|s| r.sublayer == s)
     };
-    let topic_findings: HashSet<&str> = matched_topic.into_iter().flat_map(|t| &t.finding_ids).map(String::as_str).collect();
     let mut matching: IndexMap<&str, &LiveRecordFact> = IndexMap::new();
     let mut seed_findings: IndexSet<&str> = IndexSet::new();
-    for r in atlas.records.values().filter(|r| eligible(r)) {
-        let of = |set: &IndexSet<&str>| r.targets.iter().any(|t| set.contains(t.as_str()));
-        let mut in_region = topic_findings.contains(r.id.as_str()) || (target.is_none() && topic.is_none());
-        if Some(r.id.as_str()) == target || of(&seeds) {
-            in_region = true;
-            seed_findings.insert(&r.id);
+    if target.is_none() && topic.is_none() {
+        let slice: &[usize] = if let Some(sub) = sublayer {
+            index.findings_by_sublayer.get(sub).map_or(&[], Vec::as_slice)
+        } else if let Some(st) = stratum {
+            index.findings_by_stratum.get(st).map_or(&[], Vec::as_slice)
+        } else {
+            &[]
+        };
+        for &idx in slice {
+            let (_, r) = atlas.records.get_index(idx).expect("valid index");
+            if eligible(r) {
+                matching.insert(&r.id, r);
+            }
         }
-        if in_region || of(&anchors) {
+    } else {
+        let mut candidate_idxs: Vec<usize> = Vec::new();
+        if let Some(t) = target && let Some(idx) = atlas.records.get_index_of(t) {
+            candidate_idxs.push(idx);
+        }
+        if let Some(t) = matched_topic && let Some(idxs) = index.findings_by_topic.get(&t.id) {
+            candidate_idxs.extend_from_slice(idxs);
+        }
+        for a in &anchors {
+            if let Some(idxs) = index.findings_by_target.get(*a) {
+                candidate_idxs.extend_from_slice(idxs);
+            }
+        }
+        candidate_idxs.sort_unstable();
+        candidate_idxs.dedup();
+        for idx in candidate_idxs {
+            let (_, r) = atlas.records.get_index(idx).expect("valid index");
+            if !eligible(r) {
+                continue;
+            }
+            if Some(r.id.as_str()) == target || r.targets.iter().any(|t| seeds.contains(t.as_str())) {
+                seed_findings.insert(&r.id);
+            }
             matching.insert(&r.id, r);
         }
     }
@@ -459,18 +614,24 @@ pub fn build_finding_web(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: FindingWebOpti
     let specific_anchors: IndexSet<&str> = web_anchors.iter().copied().filter(|a| !is_broad_hub(a)).collect();
     let no_specific = specific_anchors.is_empty();
     let context_anchors = if no_specific { &web_anchors } else { &specific_anchors };
-    // 5a. Adjacent checks (`GRV-*`) sharing an anchor or pinned file with >= 1 selected finding
+    // 5a. Adjacent checks (`GRV-*`) sharing an anchor or pinned file with >= 1 selected finding (indexed O(|slice|))
     let (mut holds_by_anchor, mut holds_by_path): (HashMap<&str, i64>, HashMap<&str, i64>) = Default::default();
     let mut invariants: Vec<(&LiveRecordFact, Vec<&str>, bool)> = vec![];
-    // 5b. Anchors with accepted findings, in the entire atlas
-    let mut accepted_at: HashSet<&str> = HashSet::new();
-    for r in atlas.records.values() {
-        if r.kind == "finding" && r.state == "accepted" {
-            accepted_at.extend(targets(r));
+    let mut hold_candidates: Vec<usize> = Vec::new();
+    for p in by_path.keys() {
+        if let Some(idxs) = index.holds_by_pin_path.get(*p) {
+            hold_candidates.extend_from_slice(idxs);
         }
-        if !is_active_hold(r) {
-            continue;
+    }
+    for t in by_anchor.keys().filter(|t| is_specific(t) || no_specific) {
+        if let Some(idxs) = index.holds_by_target.get(*t) {
+            hold_candidates.extend_from_slice(idxs);
         }
+    }
+    hold_candidates.sort_unstable();
+    hold_candidates.dedup();
+    for idx in hold_candidates {
+        let (_, r) = atlas.records.get_index(idx).expect("valid index");
         let mut overlap: HashSet<&str> = HashSet::new();
         let mut pin_overlap = false;
         for p in r.pin_paths.iter().flatten() {
@@ -492,10 +653,10 @@ pub fn build_finding_web(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: FindingWebOpti
     }
     invariants.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.len().cmp(&a.1.len())).then_with(|| newest_first(a.0, b.0)));
 
-    // Unprobed 1-hop curated graph neighbors (0 accepted findings in the entire atlas)
+    // 5b. Unprobed 1-hop curated graph neighbors (0 accepted findings in the entire atlas, via precomputed index.accepted_targets)
     let mut unprobed: IndexMap<&str, (&LiveRecordFact, IndexSet<&str>)> = IndexMap::new();
     for anchor in context_anchors.iter().filter(|a| by_anchor.contains_key(*a)) {
-        for near in atlas.curated_neighbors.get(*anchor).into_iter().flatten().filter(|n| !n.starts_with("PIN-") && !accepted_at.contains(n.as_str())) {
+        for near in atlas.curated_neighbors.get(*anchor).into_iter().flatten().filter(|n| !n.starts_with("PIN-") && !index.accepted_targets.contains(n.as_str())) {
             if let Some(r) = atlas.records.get(near).filter(|r| r.kind != "pin") {
                 unprobed.entry(near).or_insert_with(|| (r, IndexSet::new())).1.insert(anchor);
             }
@@ -505,12 +666,26 @@ pub fn build_finding_web(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: FindingWebOpti
     unprobed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| locale_cmp(&a.0.id, &b.0.id)));
     unprobed.truncate(10);
 
-    // 5e. Open questions / tasks / leads / follow-ups touching these anchors (dedup awareness). A proposed follow-up can
+    // 5e. Open questions / tasks / leads / follow-ups touching these anchors (dedup awareness, indexed O(|slice|)). A proposed follow-up can
     // already have an assigned task. Keep the proposal's state separate and suppress closed tasks, including those closed
     // since the last import.
     let (mut candidates, mut task_keys): (Vec<&LiveRecordFact>, Vec<&str>) = Default::default();
     let on_anchor = |r: &LiveRecordFact| r.targets.iter().any(|t| context_anchors.contains(t.as_str()));
-    for r in atlas.records.values() {
+    let mut q_candidates: Vec<usize> = Vec::new();
+    for a in context_anchors.iter() {
+        if let Some(idxs) = index.questions_by_target.get(*a) {
+            q_candidates.extend_from_slice(idxs);
+        }
+    }
+    for (n, _) in &unprobed {
+        if let Some(idxs) = index.questions_by_target.get(n.id.as_str()) {
+            q_candidates.extend_from_slice(idxs);
+        }
+    }
+    q_candidates.sort_unstable();
+    q_candidates.dedup();
+    for idx in q_candidates {
+        let (_, r) = atlas.records.get_index(idx).expect("valid index");
         let has_task = matches!(r.kind.as_str(), "task" | "follow-up");
         if !(has_task || matches!(r.kind.as_str(), "question" | "lead")) || !(on_anchor(r) || (has_task && r.targets.iter().any(|t| unprobed.iter().any(|(n, _)| n.id == *t)))) {
             continue;

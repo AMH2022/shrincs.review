@@ -452,14 +452,18 @@ pub fn cache_key(c: &TaskRequest) -> String {
         "/api/v1/misalignments" => &["state"],
         "/api/v1/follow-ups" => &["limit", "offset", "target"],
         "/api/v1/questions" => &["id", "limit", "offset", "target"],
+        "/api/v1/protocol/slice" => &["kind", "tier", "format"],
+        "/api/v1/search" => &["q", "limit", "kinds", "baseline", "severity", "state"],
         _ => &[],
     };
     let parts: Vec<String> = allowed.iter().filter_map(|p| {
         let v = c.query(p)?;
         let v = match (c.path.as_str(), *p) {
             ("/api/v1/tasks", "claimable") => if v == "true" || v == "1" { "1" } else { "0" },
-            ("/api/v1/tasks", "kind") if !v.is_empty() && !VALID_TASK_KINDS.contains(&v) => "__none__",
+            ("/api/v1/tasks", "kind") | ("/api/v1/protocol/slice", "kind") if !v.is_empty() && !VALID_TASK_KINDS.contains(&v) => "__none__",
             ("/api/v1/tasks", "state") if !v.is_empty() && !VALID_TASK_STATES.contains(&v) => "__none__",
+            ("/api/v1/protocol/slice", "tier") if v.len() > 8 => "__none__",
+            ("/api/v1/protocol/slice", "format") if !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "json" | "markdown" | "md") => "__none__",
             _ => v,
         };
         Some(format!("{p}={}", js::encode_uri_component(v)))
@@ -701,7 +705,7 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
     let gzip = if r.body.len() < GZIP_CACHE_MIN_BYTES { None } else { Some(snapshot_service::gzip(&r.body)?) };
     let etag = (r.status == 200).then(|| {
         if page_etag_path(&c.path) { Some(semantic_etag(r.body.as_ref())) }
-        else if c.path == SNAPSHOT_PATH { Some(etag_for(r.body.as_ref())) }
+        else if c.path == SNAPSHOT_PATH || matches!(c.path.as_str(), "/api/v1/protocol/slice" | "/api/v1/search") { Some(etag_for(r.body.as_ref())) }
         else { None }
     }).flatten();
     let r = CachedReply { status: r.status, body: r.body, gzip, etag };

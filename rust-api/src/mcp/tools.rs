@@ -7,7 +7,7 @@ use crate::mirror_feedback::{mirror_learning_index, mirror_view_for_finding};
 use crate::{
     bugreport::OBJECT_PROTOTYPE,
     checker::{
-        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web, lineage_tree, synthetic_task_lineage_tree},
+        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web_with_index, lineage_tree, synthetic_task_lineage_tree},
         follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds, normalise_text},
         frontmatter::parse_front_matter_marked, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
         knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::link_allowed, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
@@ -1256,7 +1256,8 @@ fn finding_web(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
         include_in_review: a.get("include_in_review") == Some(&Value::Bool(true)), max_findings: number(a, "max_findings"), max_invariants: number(a, "max_invariants"),
         max_open_questions: number(a, "max_open_questions"), site_origin: &ctx.config.site_origin, resolve_question_tasks: Some(&tasks),
     };
-    let mut web = build_finding_web(ctx, &corpus(ctx)?.atlas, opts, boundary).map_err(ToolError::InvalidParams)?;
+    let c = corpus(ctx)?;
+    let mut web = build_finding_web_with_index(ctx, &c.atlas, &c.finding_web_index(), opts, boundary).map_err(ToolError::InvalidParams)?;
     let learning = mirror_learning_index(ctx)?;
     for f in web.get_mut("findings").and_then(Value::as_array_mut).into_iter().flatten() {
         if let Some(said) = f["id"].as_str().and_then(|id| learning.by_finding.get(id)) {

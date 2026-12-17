@@ -11,18 +11,25 @@ use crate::checker::loader::read_content;
 use crate::{
     autoreview::{DesignationRow, public_designation},
     checker::{
-        derive::{FindingOutcome, derive_all}, follow_ups::{DerivedLead, FollowUpPolicy, derive_follow_ups, normalise_text}, finding_web::QuestionTasks, knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, build_knowledge_atlas},
+        derive::{FindingOutcome, NodeAssessment, derive_all, derive_finding, derive_graveyard},
+        finding_web::{FindingWebIndex, QuestionTasks},
+        follow_ups::{DerivedLead, FollowUpPolicy, derive_follow_ups, normalise_text},
+        knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, build_knowledge_atlas},
         model::{RecordFile, RepoContent}, policy::Policy, text::{ascii_runs, has_word, tokens},
     },
-    context::Ctx, js, latch::OneMaker, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state}, window::task_window, util::{Object, Res, hex, numbers, strings},
+    context::{App, Ctx}, js, latch::OneMaker, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state}, window::task_window, util::{Object, Res, numbers, strings},
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{collections::{HashMap, HashSet}, hash::{DefaultHasher, Hash, Hasher}, path::Path, sync::{Arc, OnceLock}};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+    sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering as AtomicOrdering}},
+};
 
 /// Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP).
 pub const ENTRY_KINDS: [&str; 10] = ["finding", "review", "decision", "lead", "follow-up", "graveyard", "coverage", "task", "node", "pin"];
@@ -146,6 +153,10 @@ type SpecVersions = HashMap<String, Value>;
 struct StaticCorpus {
     entries: Vec<Entry>,
     index: FxHashMap<String, u32>,
+    /// Lowercased ID -> static entry index for O(1) case-insensitive exact-ID lookup.
+    lower_index: FxHashMap<String, u32>,
+    /// Rare case-insensitive ID collisions (if two distinct IDs differ only by case).
+    lower_dups: Vec<(String, u32)>,
     /// target/link-target ID -> entries pointing at it (links, targets, subject).
     incoming: IndexMap<String, Vec<u32>, FxBuildHasher>,
     follow_ups: Vec<DerivedLead>,
@@ -168,12 +179,18 @@ pub struct Corpus {
     /// Null results derived from decided findings; their places follow the static entries.
     derived: Vec<Entry>,
     derived_index: HashMap<String, u32>,
+    derived_lower_index: HashMap<String, u32>,
     derived_incoming: IndexMap<String, Vec<u32>>,
     pub outcomes: IndexMap<String, FindingOutcome>,
     follow_up_tasks: HashMap<String, (String, String)>,
+    live_task_states: Arc<HashMap<String, String>>,
+    node_statuses: Arc<Object>,
+    assessments: Arc<HashMap<String, NodeAssessment>>,
     designations: HashMap<String, DesignationRow>,
     repo: Option<Arc<RepoContent>>,
-    pub atlas: KnowledgeAtlas,
+    pub atlas: Arc<KnowledgeAtlas>,
+    finding_web: Arc<OnceLock<Arc<FindingWebIndex>>>,
+    atlas_built_at_ms: i64,
     pub baseline_current: String,
     pub built_at: String,
     /// The same indexes of `derived`, and what the retired tasks count for in the static one.
@@ -211,6 +228,22 @@ impl Corpus {
     }
     pub fn get(&self, id: &str) -> Option<Live<'_>> {
         self.place(id).map(|i| self.at(i))
+    }
+    /// O(1) case-insensitive exact-ID lookup across static and derived entries.
+    pub fn get_case_insensitive(&self, id: &str) -> Option<Live<'_>> {
+        if let Some(e) = self.get(id) {
+            return Some(e);
+        }
+        let lower = id.to_lowercase();
+        self.base.lower_index.get(&lower).or_else(|| self.derived_lower_index.get(&lower)).copied().map(|i| self.at(i))
+    }
+    /// Lazily-built inverted index for `finding_web`, shared across requests and incremental patches that reuse `atlas`.
+    pub fn finding_web_index(&self) -> Arc<FindingWebIndex> {
+        self.finding_web.get_or_init(|| Arc::new(FindingWebIndex::build(&self.atlas))).clone()
+    }
+    /// Identity pointer of the underlying `KnowledgeAtlas` (useful for verifying atlas reuse across incremental patches).
+    pub fn atlas_ptr(&self) -> *const KnowledgeAtlas {
+        Arc::as_ptr(&self.atlas)
     }
     pub fn has(&self, id: &str) -> bool {
         self.place(id).is_some()
@@ -346,22 +379,72 @@ impl Corpus {
         let index = || self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
         let mut score = vec![0u32; self.len()];
         for w in words {
-            // A word with any other character is not in the index: every text is read for it.
-            let from = if w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            if w.is_empty() {
+                continue;
+            }
+            let from = if is_ascii_alnum(w) {
                 if let Some((title, any)) = index().get(w) {
                     any.iter().for_each(|i| score[*i as usize] += 1);
                     title.iter().for_each(|i| score[*i as usize] += 2);
                 }
                 self.base.entries.len()
             } else {
-                0
+                let mut parts: Vec<&[u8]> = Vec::new();
+                ascii_runs(w, |r| parts.push(r));
+                if parts.is_empty() {
+                    // Purely non-ASCII token (no ASCII alphanumeric anchor): fall back to full scan.
+                    0
+                } else {
+                    let idx = index();
+                    let exact = is_ascii_ident(w).then(|| idx.get(w)).flatten();
+                    if let Some((exact_title, exact_any)) = exact {
+                        exact_any.iter().for_each(|i| score[*i as usize] += 1);
+                        exact_title.iter().for_each(|i| score[*i as usize] += 2);
+                    }
+                    // Every entry matching `has_word(_, w)` MUST contain every maximal `[a-z0-9]` run in `w`.
+                    // Intersect the parts' posting lists so compound/hyphenated/underscored queries stay O(min posting list).
+                    let part_postings: Option<Vec<&(Vec<u32>, Vec<u32>)>> = parts.iter().map(|p| idx.get_bytes(p)).collect();
+                    if let Some(part_postings) = part_postings {
+                        let any_lists: Vec<&[u32]> = part_postings.iter().map(|(_, any)| any.as_slice()).collect();
+                        let candidates = intersect_sorted(&any_lists);
+                        let (exact_title, exact_any) = exact.map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+                        for entry_idx in candidates {
+                            if exact_title.binary_search(&entry_idx).is_ok() {
+                                continue;
+                            }
+                            if exact_any.binary_search(&entry_idx).is_ok() {
+                                // Already got +1 from exact_any; only check if `w` also appears as a sub-identifier in title.
+                                if part_postings.iter().all(|(t, _)| t.binary_search(&entry_idx).is_ok())
+                                    && has_word(&self.base.entries[entry_idx as usize].title().to_lowercase(), w)
+                                {
+                                    score[entry_idx as usize] += 2;
+                                }
+                                continue;
+                            }
+                            score[entry_idx as usize] += self.base.entries[entry_idx as usize].score_word(w);
+                        }
+                    }
+                    self.base.entries.len()
+                }
             };
-            let found: Vec<u32> = (from as u32..self.len() as u32).into_par_iter().map(|i| self.at(i).entry.score_word(w)).collect();
-            score[from..].iter_mut().zip(found).for_each(|(s, f)| *s += f);
+            if from < self.len() {
+                let found: Vec<u32> = (from as u32..self.len() as u32).into_par_iter().map(|i| self.at(i).entry.score_word(w)).collect();
+                score[from..].iter_mut().zip(found).for_each(|(s, f)| *s += f);
+            }
         }
         if !raw.is_empty() {
-            let raw = raw.to_lowercase();
-            self.entries().filter(|e| e.id.len() == raw.len() && e.id.to_lowercase() == raw).for_each(|e| score[e.at as usize] = 1000);
+            let raw_lower = raw.to_lowercase();
+            if let Some(&i) = self.base.lower_index.get(&raw_lower) {
+                score[i as usize] = 1000;
+            }
+            for (k, i) in &self.base.lower_dups {
+                if *k == raw_lower {
+                    score[*i as usize] = 1000;
+                }
+            }
+            if let Some(&i) = self.derived_lower_index.get(&raw_lower) {
+                score[i as usize] = 1000;
+            }
         }
         score.into_iter().enumerate().filter(|(_, s)| *s > 0).map(|(i, s)| (s, self.at(i as u32))).collect()
     }
@@ -408,23 +491,83 @@ fn or_null_of(r: &RecordFile, key: &str) -> Value {
 
 // ---- building -----------------------------------------------------------------------------------------------------
 
-/// State of the designations: they change outcomes without a new import (ADR 0035).
-fn designation_version(ctx: &Ctx) -> Res<String> {
-    type Row = (String, String, Option<String>, String, Option<String>, Option<String>, String);
-    let rows = ctx.db.all::<Row>("SELECT object, verdict, severity, effect, confirmed_at, prover_verified_at, at FROM designations ORDER BY object", [])?;
-    let mut hash = Sha256::new();
-    for (object, verdict, severity, effect, confirmed, prover, at) in &rows {
-        let or = |s: &Option<String>| s.clone().unwrap_or_default();
-        hash.update(js::Utf8::into_utf8(format!("{object}\0{verdict}\0{}\0{effect}\0{}\0{}\0{at}\n", or(severity), or(confirmed), or(prover))));
-    }
-    Ok(format!("{}:{}", rows.len(), hex(&hash.finalize())))
+/// Monotonic per-App counter bumped on designation mutations.
+#[derive(Default)]
+struct DesignationGeneration(AtomicU64);
+
+/// Increment the per-App monotonic designation generation counter (O(1), lock-free).
+pub fn bump_designation_generation(app: &App) -> u64 {
+    app.state.get(DesignationGeneration::default).0.fetch_add(1, AtomicOrdering::AcqRel) + 1
 }
+
+/// Read the current per-App monotonic designation generation counter.
+pub fn designation_generation(app: &App) -> u64 {
+    app.state.get(DesignationGeneration::default).0.load(AtomicOrdering::Acquire)
+}
+
+/// Lightweight O(1) stamp of designations state without full-row materialization, sorting, or SHA-256 hashing (ADR 0035).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct DesignationVersion {
+    gen: u64,
+    audit_seq: i64,
+    count: i64,
+    latest: String,
+    checksum: i64,
+}
+
+fn designation_version(ctx: &Ctx) -> Res<DesignationVersion> {
+    let gen = designation_generation(&ctx.app);
+    // Four O(log N) covering-index rightmost seeks on `audit_op_seq`.
+    let audit_seq = ctx.db.get::<i64>(
+        "SELECT MAX(s) FROM (
+            SELECT COALESCE(MAX(seq), 0) AS s FROM audit WHERE op = 'auto-review.designate'
+            UNION ALL SELECT COALESCE(MAX(seq), 0) FROM audit WHERE op = 'auto-review.confirm'
+            UNION ALL SELECT COALESCE(MAX(seq), 0) FROM audit WHERE op = 'auto-review.prover-verified'
+            UNION ALL SELECT COALESCE(MAX(seq), 0) FROM audit WHERE op = 'auto-review.clear'
+        )",
+        [],
+    )?.unwrap_or(0);
+    // Single SQLite-side aggregate (no ORDER BY, no per-row Rust allocations, no SHA-256) so direct SQL writes
+    // outside audit (e.g. replay/unit tests) are still detected deterministically.
+    let (count, latest, checksum) = ctx.db.get::<(i64, String, i64)>(
+        "SELECT COUNT(*),
+            COALESCE(MAX(COALESCE(confirmed_at, prover_verified_at, at)), ''),
+            COALESCE(SUM(
+                LENGTH(object) * 31
+                + LENGTH(verdict) * 7
+                + COALESCE(UNICODE(verdict), 0) * 13
+                + COALESCE(UNICODE(SUBSTR(verdict, 2, 1)), 0) * 17
+                + COALESCE(UNICODE(effect), 0) * 5
+                + COALESCE(UNICODE(severity), 0) * 3
+                + COALESCE(LENGTH(confirmed_at), 0) * 19
+                + COALESCE(LENGTH(prover_verified_at), 0) * 23
+            ), 0)
+         FROM designations",
+        [],
+    )?.unwrap_or((0, String::new(), 0));
+    Ok(DesignationVersion { gen, audit_seq, count, latest, checksum })
+}
+
+/// Maximum number of changed finding designations patched incrementally before falling back to a full rebuild.
+const MAX_INCREMENTAL_PATCH: usize = 32;
+/// Minimum corpus size above which `build_knowledge_atlas` rebuilds are debounced across single auto-review completions.
+/// Smaller corpora (such as unit and replay fixtures) rebuild the atlas immediately when a finding outcome changes.
+const ATLAS_DEBOUNCE_MIN_ENTRIES: usize = 500;
+/// Debounce window (ms) for coalescing `build_knowledge_atlas` rebuilds during rapid auto-review completions.
+const ATLAS_REBUILD_DEBOUNCE_MS: i64 = 30_000;
 
 /// The last corpus, with the content and designations it was built from. Requests at the same time share one build.
 #[derive(Default)]
 struct Cache {
-    last: Mutex<Option<(Arc<RepoContent>, String, Arc<Corpus>)>>,
+    last: Mutex<Option<(Arc<RepoContent>, DesignationVersion, Arc<Corpus>)>>,
     maker: OneMaker,
+}
+
+/// Return the lazily-built `FindingWebIndex` if `atlas` belongs to the currently cached `Corpus`.
+pub(crate) fn cached_finding_web_index(ctx: &Ctx, atlas: &KnowledgeAtlas) -> Option<Arc<FindingWebIndex>> {
+    let cache = ctx.app.state.peek::<Cache>()?;
+    let c = cache.last.lock().as_ref().filter(|(_, _, c)| std::ptr::eq(Arc::as_ptr(&c.atlas), atlas as *const KnowledgeAtlas)).map(|(_, _, c)| c.clone())?;
+    Some(c.finding_web_index())
 }
 
 pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
@@ -433,11 +576,176 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
     let cache = ctx.app.state.get(Cache::default);
     let last = || cache.last.lock().as_ref().filter(|(r, v, _)| Arc::ptr_eq(r, repo) && *v == version).map(|k| k.2.clone());
     cache.maker.get(ctx, "corpus", last, || {
-        let c = Arc::new(build(ctx, Some(repo))?);
-        c.warm();
+        let prev = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
+        let c = if let Some(prev) = prev {
+            match try_patch_corpus(ctx, repo, &prev)? {
+                PatchOutcome::Unchanged => prev,
+                PatchOutcome::Patched(patched) => Arc::new(patched),
+                PatchOutcome::FullRebuild => {
+                    let c = Arc::new(build(ctx, Some(repo))?);
+                    c.warm();
+                    c
+                }
+            }
+        } else {
+            let c = Arc::new(build(ctx, Some(repo))?);
+            c.warm();
+            c
+        };
         *cache.last.lock() = Some((repo.clone(), version.clone(), c.clone()));
         Ok(c)
     })
+}
+
+enum PatchOutcome {
+    Unchanged,
+    Patched(Corpus),
+    FullRebuild,
+}
+
+fn designation_row_eq(a: &DesignationRow, b: &DesignationRow) -> bool {
+    a.object == b.object
+        && a.kind == b.kind
+        && a.job == b.job
+        && a.content_hash == b.content_hash
+        && a.verdict == b.verdict
+        && a.severity == b.severity
+        && a.confidence.to_bits() == b.confidence.to_bits()
+        && a.duplicate_of == b.duplicate_of
+        && a.citations == b.citations
+        && a.reasoning == b.reasoning
+        && a.model == b.model
+        && a.cost_micros.to_bits() == b.cost_micros.to_bits()
+        && a.effect == b.effect
+        && a.confirmed_by == b.confirmed_by
+        && a.confirmed_at == b.confirmed_at
+        && a.at == b.at
+        && a.proof_related == b.proof_related
+        && a.prover_verified_by == b.prover_verified_by
+        && a.prover_verified_at == b.prover_verified_at
+        && a.prover_evidence == b.prover_evidence
+        && a.finding_hash == b.finding_hash
+}
+
+fn is_derived_graveyard_state(state: &str) -> bool {
+    matches!(state, "withdrawn" | "refuted" | "duplicate")
+}
+
+/// Incrementally patch finding outcomes when only a small batch of finding designations changed,
+/// avoiding full 123k-record `derive_all` and debouncing `build_knowledge_atlas` rebuilds.
+fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> Res<PatchOutcome> {
+    let designations: HashMap<String, DesignationRow> = ctx.db.all::<DesignationRow>("SELECT * FROM designations", [])?.into_iter().map(|r| (r.object.clone(), r)).collect();
+    let mut changed: Vec<String> = Vec::new();
+    for (id, row) in &designations {
+        if prev.designations.get(id).is_none_or(|old| !designation_row_eq(old, row)) {
+            changed.push(id.clone());
+        }
+    }
+    for id in prev.designations.keys() {
+        if !designations.contains_key(id) {
+            changed.push(id.clone());
+        }
+    }
+    if changed.is_empty() {
+        return Ok(PatchOutcome::Unchanged);
+    }
+    if changed.len() > MAX_INCREMENTAL_PATCH {
+        return Ok(PatchOutcome::FullRebuild);
+    }
+    // Only finding designations can be patched without recomputing node supersessions.
+    let mut finding_targets: Vec<(String, usize, usize)> = Vec::with_capacity(changed.len());
+    for id in changed {
+        let Some(&entry_idx) = prev.base.index.get(&id) else {
+            return Ok(PatchOutcome::FullRebuild);
+        };
+        let Facts::Finding(finding_idx) = prev.base.entries[entry_idx as usize].facts else {
+            return Ok(PatchOutcome::FullRebuild);
+        };
+        finding_targets.push((id, entry_idx as usize, finding_idx));
+    }
+
+    let assessment = derive_ctx(ctx, Some(repo))?;
+    let mut live = prev.live.clone();
+    let mut outcomes = prev.outcomes.clone();
+    let mut outcome_impacted = false;
+    let mut derived_impacted = false;
+
+    for (id, entry_idx, finding_idx) in finding_targets {
+        let new_outcome = derive_finding(&repo.findings[finding_idx], &assessment)?;
+        if let Some(old) = prev.outcomes.get(&id) {
+            if old.state != new_outcome.state
+                || old.verified_severity != new_outcome.verified_severity
+                || old.duplicate_of != new_outcome.duplicate_of
+                || old.review_round != new_outcome.review_round
+                || old.reviews.len() != new_outcome.reviews.len()
+            {
+                outcome_impacted = true;
+            }
+            if is_derived_graveyard_state(&old.state) || is_derived_graveyard_state(&new_outcome.state) {
+                if old.state != new_outcome.state || old.duplicate_of != new_outcome.duplicate_of {
+                    derived_impacted = true;
+                }
+            }
+        } else {
+            outcome_impacted = true;
+            if is_derived_graveyard_state(&new_outcome.state) {
+                derived_impacted = true;
+            }
+        }
+        live[entry_idx].0 = Some(new_outcome.state.clone());
+        live[entry_idx].1 = new_outcome.verified_severity.clone().or_else(|| prev.base.entries[entry_idx].severity.clone());
+        outcomes.insert(id, new_outcome);
+    }
+
+    let (derived, derived_index, derived_lower_index, derived_incoming) = if derived_impacted {
+        let outcomes_vec: Vec<FindingOutcome> = outcomes.values().cloned().collect();
+        let graveyard = derive_graveyard(repo, &outcomes_vec, &[])?;
+        build_derived_entries(&prev.base, &graveyard)
+    } else {
+        (prev.derived.clone(), prev.derived_index.clone(), prev.derived_lower_index.clone(), prev.derived_incoming.clone())
+    };
+
+    let now_ms = ctx.now();
+    let debounce_atlas = prev.base.entries.len() >= ATLAS_DEBOUNCE_MIN_ENTRIES
+        && now_ms.saturating_sub(prev.atlas_built_at_ms) < ATLAS_REBUILD_DEBOUNCE_MS;
+    let (atlas, finding_web, atlas_built_at_ms) = if !outcome_impacted || debounce_atlas {
+        (prev.atlas.clone(), prev.finding_web.clone(), prev.atlas_built_at_ms)
+    } else {
+        let outcomes_vec: Vec<FindingOutcome> = outcomes.values().cloned().collect();
+        let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions {
+            policy: Some(ctx.policy.clone()),
+            outcomes: Some(&outcomes_vec),
+            node_statuses: Some(&prev.node_statuses),
+            follow_ups: Some(&prev.base.follow_ups),
+            dctx: Some(&assessment),
+            assessments: Some(&prev.assessments),
+            live_task_states: Some(&prev.live_task_states),
+            ..Default::default()
+        })?);
+        (atlas, Arc::new(OnceLock::new()), now_ms)
+    };
+
+    Ok(PatchOutcome::Patched(Corpus {
+        base: prev.base.clone(),
+        live,
+        derived,
+        derived_index,
+        derived_lower_index,
+        derived_incoming,
+        outcomes,
+        follow_up_tasks: prev.follow_up_tasks.clone(),
+        live_task_states: prev.live_task_states.clone(),
+        node_statuses: prev.node_statuses.clone(),
+        assessments: prev.assessments.clone(),
+        designations,
+        repo: Some(repo.clone()),
+        atlas,
+        finding_web,
+        atlas_built_at_ms,
+        baseline_current: prev.baseline_current.clone(),
+        built_at: ctx.now_iso(),
+        derived_related: OnceLock::new(),
+    }))
 }
 
 /// Resolve only the tasks touching a finding web's anchors. Lease state can change between imports, so keep this projection
@@ -575,10 +883,43 @@ fn build_static(policy: &Policy, repo: Option<&RepoContent>) -> StaticCorpus {
         }
     }
     let (baselines, spec_versions) = repo.map(|r| read_baselines(Path::new(&r.root))).unwrap_or_default();
+    let mut lower_index: FxHashMap<String, u32> = FxHashMap::with_capacity_and_hasher(entries.len(), FxBuildHasher);
+    let mut lower_dups: Vec<(String, u32)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let lower = e.id.to_lowercase();
+        if lower_index.contains_key(&lower) {
+            lower_dups.push((lower, i as u32));
+        } else {
+            lower_index.insert(lower, i as u32);
+        }
+    }
     StaticCorpus {
-        index: entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i as u32)).collect(), incoming, last_updated: last_updated.to_owned(), follow_ups,
+        index: entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i as u32)).collect(), lower_index, lower_dups, incoming, last_updated: last_updated.to_owned(), follow_ups,
         asker_credit: js::num(policy.number(&["points", "follow_up_credit"], 0.0)), baselines, spec_versions, words: OnceLock::new(), duplicates: OnceLock::new(), related: OnceLock::new(), maker: OneMaker::default(), entries,
     }
+}
+
+fn build_derived_entries(base: &StaticCorpus, graveyard: &[crate::checker::derive::DerivedGraveyardEntry]) -> (Vec<Entry>, HashMap<String, u32>, HashMap<String, u32>, IndexMap<String, Vec<u32>>) {
+    let mut derived: Vec<Entry> = vec![];
+    let mut derived_index: HashMap<String, u32> = HashMap::new();
+    let mut derived_lower_index: HashMap<String, u32> = HashMap::new();
+    let mut derived_incoming: IndexMap<String, Vec<u32>> = IndexMap::new();
+    for g in graveyard.iter().filter(|g| g.derived) {
+        if base.index.contains_key(&g.id) || derived_index.contains_key(&g.id) {
+            continue;
+        }
+        let (i, at) = ((base.entries.len() + derived.len()) as u32, js::slice(&g.at, 0, 10).into_owned());
+        derived_index.insert(g.id.clone(), i);
+        derived_lower_index.insert(g.id.to_lowercase(), i);
+        derived_incoming.entry(g.subject.clone()).or_default().push(i);
+        derived.push(Entry {
+            id: g.id.clone(), kind: "graveyard", typ: "graveyard".into(), path: None, baseline: None, state: Some(g.kind.clone()), severity: None, created: at.clone(), updated: at,
+            authors: g.authors.clone(), targets: vec![g.subject.clone()], trusted: false,
+            record: Arc::new(RecordFile { path: String::new(), data: json!({ "summary": g.summary }), body: String::new() }), fields: &["summary"],
+            facts: Facts::Given(match json!({ "graveyard_kind": g.kind, "reason_code": g.reason_code, "subject": g.subject, "derived": true }) { Value::Object(o) => o, _ => unreachable!() }),
+        });
+    }
+    (derived, derived_index, derived_lower_index, derived_incoming)
 }
 
 /// The static corpus of one content (`staticCache`).
@@ -586,11 +927,14 @@ struct StaticCache(Arc<StaticCorpus>);
 
 fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
     let built_at = || ctx.now_iso();
+    let now_ms = ctx.now();
     let Some(repo) = repo else {
         let empty = RepoContent { baseline_current: "R0".into(), governance: (*ctx.governance).clone(), ..Default::default() };
         return Ok(Corpus {
-            base: Arc::new(build_static(&ctx.policy, None)), live: vec![], derived: vec![], derived_index: HashMap::new(), derived_incoming: IndexMap::new(), outcomes: IndexMap::new(),
-            follow_up_tasks: HashMap::new(), designations: HashMap::new(), repo: None, atlas: build_knowledge_atlas(&empty, BuildAtlasOptions { policy: Some(ctx.policy.clone()), ..Default::default() })?,
+            base: Arc::new(build_static(&ctx.policy, None)), live: vec![], derived: vec![], derived_index: HashMap::new(), derived_lower_index: HashMap::new(), derived_incoming: IndexMap::new(), outcomes: IndexMap::new(),
+            follow_up_tasks: HashMap::new(), live_task_states: Arc::new(HashMap::new()), node_statuses: Arc::new(Object::new()), assessments: Arc::new(HashMap::new()), designations: HashMap::new(), repo: None,
+            atlas: Arc::new(build_knowledge_atlas(&empty, BuildAtlasOptions { policy: Some(ctx.policy.clone()), ..Default::default() })?),
+            finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms,
             baseline_current: "R0".into(), built_at: built_at(), derived_related: OnceLock::new(),
         });
     };
@@ -629,30 +973,16 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
             _ => {}
         }
     }
-    let mut derived: Vec<Entry> = vec![];
-    let mut derived_index: HashMap<String, u32> = HashMap::new();
-    let mut derived_incoming: IndexMap<String, Vec<u32>> = IndexMap::new();
-    for g in derived_all.graveyard.iter().filter(|g| g.derived) {
-        if base.index.contains_key(&g.id) || derived_index.contains_key(&g.id) {
-            continue;
-        }
-        let (i, at) = ((base.entries.len() + derived.len()) as u32, js::slice(&g.at, 0, 10).into_owned());
-        derived_index.insert(g.id.clone(), i);
-        derived_incoming.entry(g.subject.clone()).or_default().push(i);
-        derived.push(Entry {
-            id: g.id.clone(), kind: "graveyard", typ: "graveyard".into(), path: None, baseline: None, state: Some(g.kind.clone()), severity: None, created: at.clone(), updated: at,
-            authors: g.authors.clone(), targets: vec![g.subject.clone()], trusted: false,
-            record: Arc::new(RecordFile { path: String::new(), data: json!({ "summary": g.summary }), body: String::new() }), fields: &["summary"],
-            facts: Facts::Given(match json!({ "graveyard_kind": g.kind, "reason_code": g.reason_code, "subject": g.subject, "derived": true }) { Value::Object(o) => o, _ => unreachable!() }),
-        });
-    }
-    let atlas = build_knowledge_atlas(repo, BuildAtlasOptions {
+    let (derived, derived_index, derived_lower_index, derived_incoming) = build_derived_entries(&base, &derived_all.graveyard);
+    let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions {
         policy: Some(ctx.policy.clone()), outcomes: Some(&derived_all.findings), node_statuses: Some(&derived_all.nodes), follow_ups: Some(&base.follow_ups), dctx: Some(&assessment),
         assessments: Some(&derived_all.assessments), live_task_states: Some(&live_task_states), ..Default::default()
-    })?;
+    })?);
     Ok(Corpus {
-        live, derived, derived_index, derived_incoming, outcomes, follow_up_tasks, designations, repo: Some(repo.clone()), atlas, baseline_current: repo.baseline_current.clone(),
-        built_at: built_at(), base, derived_related: OnceLock::new(),
+        live, derived, derived_index, derived_lower_index, derived_incoming, outcomes, follow_up_tasks,
+        live_task_states: Arc::new(live_task_states), node_statuses: Arc::new(derived_all.nodes), assessments: Arc::new(derived_all.assessments),
+        designations, repo: Some(repo.clone()), atlas, finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms,
+        baseline_current: repo.baseline_current.clone(), built_at: built_at(), base, derived_related: OnceLock::new(),
     })
 }
 
@@ -672,12 +1002,80 @@ impl Entry {
 }
 
 const SHARDS: usize = 32;
+const MAX_IDENT_BYTES: usize = 128;
+
+fn is_ascii_alnum(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// True for a compound ASCII identifier like `fnd-081361`, `task-083132`, or `ossl_ed448_pubkey_verify`.
+fn is_ascii_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 3 || b.len() > MAX_IDENT_BYTES {
+        return false;
+    }
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    alnum(b[0]) && alnum(b[b.len() - 1])
+        && b.iter().any(|&c| c == b'-' || c == b'_')
+        && b.iter().all(|&c| alnum(c) || c == b'-' || c == b'_')
+}
+
+/// Calls `f` with each compound hyphenated/underscored ASCII identifier (e.g. `fnd-081361`, `ossl_ed448_pubkey_verify`)
+/// in lowercased text, keeping security/symbol queries O(posting list) in `WordIndex`.
+fn ident_runs(lower: &str, mut f: impl FnMut(&[u8])) {
+    let is_ident_byte = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_';
+    let is_sep = |b: u8| b == b'-' || b == b'_';
+    for raw in lower.as_bytes().split(|b| !is_ident_byte(b)) {
+        let start = raw.iter().position(|&b| !is_sep(b));
+        let end = raw.iter().rposition(|&b| !is_sep(b));
+        let (Some(s), Some(e)) = (start, end) else { continue };
+        let trimmed = &raw[s..=e];
+        if trimmed.len() >= 3 && trimmed.len() <= MAX_IDENT_BYTES && trimmed.iter().any(|&b| is_sep(b)) {
+            f(trimmed);
+        }
+    }
+}
+
+/// Tokenize a search query preserving hyphenated/underscored identifiers (`FND-081361`, `TASK-083132`,
+/// `ossl_ed448_pubkey_verify`) alongside regular words (>= 3 chars), lowercased and deduplicated in order.
+pub fn search_tokens(raw: &str) -> Vec<String> {
+    let norm = raw.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for raw_tok in norm.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')) {
+        let tok = raw_tok.trim_matches(|c| c == '-' || c == '_');
+        if tok.chars().count() >= 3 && !out.iter().any(|x| x == tok) {
+            out.push(tok.to_owned());
+        }
+    }
+    out
+}
+
+/// Intersect sorted posting lists starting from the shortest list.
+fn intersect_sorted(lists: &[&[u32]]) -> Vec<u32> {
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    let mut ordered: Vec<&[u32]> = lists.to_vec();
+    ordered.sort_unstable_by_key(|l| l.len());
+    let first = ordered[0];
+    if first.is_empty() {
+        return Vec::new();
+    }
+    let mut out = first.to_vec();
+    for other in &ordered[1..] {
+        out.retain(|id| other.binary_search(id).is_ok());
+        if out.is_empty() {
+            break;
+        }
+    }
+    out
+}
 
 /// The entries with a word in the title, and those with it anywhere.
 type Postings = FxHashMap<u64, (Vec<u32>, Vec<u32>)>;
 
-/// Word -> entries, for the words `has_word` can find for a token of ASCII letters and digits: whole runs of them in the
-/// lowercased text. Words are kept as 64-bit hashes.
+/// Word -> entries, for both pure ASCII alphanumeric words and compound hyphenated/underscored identifiers
+/// (`FND-081361`, `TASK-083132`, `ossl_ed448_pubkey_verify`). Words are kept as 64-bit hashes.
 struct WordIndex(Vec<Postings>);
 
 fn hash(word: &[u8]) -> u64 {
@@ -691,7 +1089,11 @@ impl WordIndex {
         let words: Vec<(Vec<u64>, Vec<u64>)> = entries.par_iter().map(|e| {
             let collect = |texts: &mut dyn Iterator<Item = &str>| {
                 let mut v = vec![];
-                texts.for_each(|t| ascii_runs(&t.to_lowercase(), |w| v.push(hash(w))));
+                texts.for_each(|t| {
+                    let lower = t.to_lowercase();
+                    ascii_runs(&lower, |w| v.push(hash(w)));
+                    ident_runs(&lower, |w| v.push(hash(w)));
+                });
                 v.sort_unstable();
                 v.dedup();
                 v
@@ -709,9 +1111,12 @@ impl WordIndex {
             m
         }).collect())
     }
-    fn get(&self, word: &str) -> Option<&(Vec<u32>, Vec<u32>)> {
-        let h = hash(word.as_bytes());
+    fn get_bytes(&self, word: &[u8]) -> Option<&(Vec<u32>, Vec<u32>)> {
+        let h = hash(word);
         self.0[(h >> 59) as usize].get(&h)
+    }
+    fn get(&self, word: &str) -> Option<&(Vec<u32>, Vec<u32>)> {
+        self.get_bytes(word.as_bytes())
     }
 }
 
