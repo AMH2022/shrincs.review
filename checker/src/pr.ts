@@ -352,7 +352,8 @@ export function checkTreeEntries(files: PrFile[], opts: { allowExecutable?: bool
 /** Extra platform paths of REQ-701 that are not in policy/paths.yaml's `platform` list. */
 const EXTRA_PLATFORM = [
   "proofs/**/lakefile*", "proofs/**/lake-manifest.json", "proofs/**/lean-toolchain", "proofs/**/flake.*",
-  "proofs/**/_CoqProject", "proofs/**/dune*", "proofs/**/Makefile*", "proofs/**/*.opam",
+  "proofs/**/_CoqProject", "proofs/**/_RocqProject", "proofs/**/dune*",
+  "proofs/**/Makefile*", "proofs/**/makefile", "proofs/**/GNUmakefile", "proofs/**/*.opam",
 ];
 
 /** Exact paths an orchestrator proposal PR may create (mirrors orchestrator/executor.ts pathAllowed). */

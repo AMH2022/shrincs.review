@@ -379,4 +379,13 @@ describe("witness.json PR checks", () => {
     expect(isPlatformPath("proofs/lean/lakefile.toml", policy)).toBe(true);
     expect(isPlatformPath("crosstest/harness/run_tvs.py", policy)).toBe(true);
   });
+
+  it("treats bin/** and proof build-file variants (_RocqProject, makefile, GNUmakefile) as platform paths (SEC-16)", () => {
+    expect(isPlatformPath("bin/api", policy)).toBe(true);
+    expect(isPlatformPath("bin/nested/helper.sh", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/_RocqProject", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/makefile", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/GNUmakefile", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/Proof.v", policy)).toBe(false);
+  });
 });

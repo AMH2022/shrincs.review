@@ -1,0 +1,53 @@
+# Weekly grouped dependency update checks for platform toolchains and IaC.
+# All Dependabot PRs touch CODEOWNERS-protected platform paths and require maintainer review.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      npm-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/rust-api"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      cargo-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "terraform"
+    directory: "/infra/envs/prod"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      terraform-prod:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "terraform"
+    directory: "/infra/bootstrap"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      terraform-bootstrap:
+        patterns:
+          - "*"

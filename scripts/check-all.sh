@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step() { echo; echo "=== $* ==="; }
-step install; bun install --frozen-lockfile
+step install; bun install --frozen-lockfile --ignore-scripts
 step lint; bun run lint
 step typecheck; bun run typecheck
 step validate; bun run validate

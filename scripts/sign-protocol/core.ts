@@ -36,6 +36,7 @@ export interface SignArgs {
   version: string;
   key?: string;
   dryRun: boolean;
+  custodial?: boolean;
   remote?: string;
   base?: string;
 }
@@ -49,7 +50,7 @@ export class SignError extends Error {
   }
 }
 
-const USAGE = "usage: bun run sign-protocol <version> [--key <minisign-secret-key-path>] [--dry-run]";
+const USAGE = "usage: bun run sign-protocol <version> [--key <minisign-secret-key-path>] [--custodial] [--dry-run]";
 
 export function parseArgs(argv: string[]): SignArgs {
   const args = argv.filter((a) => a !== "--");
@@ -57,6 +58,7 @@ export function parseArgs(argv: string[]): SignArgs {
   for (let i = 0; i < args.length; i++) {
     const a = args[i] as string;
     if (a === "--dry-run") out.dryRun = true;
+    else if (a === "--custodial") out.custodial = true;
     else if (a === "--key") {
       const v = args[++i];
       if (v === undefined || v.startsWith("--")) throw new SignError(EXIT.usage, `--key needs a path\n${USAGE}`);
@@ -272,9 +274,24 @@ export function signProtocol(args: SignArgs, deps: Deps): number {
       log(`done: ${tag} signed and pushed`);
       return EXIT.ok;
     }
+    const detectCustodial = (): boolean => {
+      if (args.custodial) return true;
+      const envFlag = env.SIGN_PROTOCOL_CUSTODIAL;
+      if (envFlag === "1" || envFlag === "true") return true;
+      const keysRaw = show(head, "protocol/signing-keys.json");
+      if (!keysRaw) return false;
+      try {
+        const parsed = JSON.parse(keysRaw.toString("utf8")) as { keys?: { status?: string; custody?: string }[] };
+        const currentKey = parsed.keys?.find((k) => k.status === "current");
+        return typeof currentKey?.custody === "string" && /\bcustodial\b/i.test(currentKey.custody);
+      } catch {
+        return false;
+      }
+    };
+    const custodial = detectCustodial();
     const branch = prBranch(v);
     const title = `protocol: minisign signature for v${v}`;
-    const body = prBody(v, sha, tag, tagCommit, sigFiles, protoVersion ?? v);
+    const body = prBody(v, sha, tag, tagCommit, sigFiles, protoVersion ?? v, { custodial });
     const bodyPath = join(scratch, "pr-body.md");
     writeFileSync(bodyPath, body);
     const lsBranch = ro("git", ["ls-remote", "--heads", remote, `refs/heads/${branch}`]);
@@ -290,7 +307,8 @@ export function signProtocol(args: SignArgs, deps: Deps): number {
         if (dry) log(`[dry-run] would copy the signature to ${sigFiles.join(", ")} in ${wt}`);
         else for (const f of sigFiles) writeFileSync(join(wt, f), readFileSync(sigPath));
         const commitMsg = join(scratch, "commit-msg.txt");
-        writeFileSync(commitMsg, `${title}\n\nAdds the owner's minisign signature for ${versionPath}\n(sha256 ${sha}), made by bun run sign-protocol ${v}.\nGit tag ${tag} is on ${tagCommit}.\n\nAgent: none/none\nTask: none\n`);
+        const sigDesc = custodial ? "custodial minisign signature" : "owner's minisign signature";
+        writeFileSync(commitMsg, `${title}\n\nAdds the ${sigDesc} for ${versionPath}\n(sha256 ${sha}), made by bun run sign-protocol ${v}.\nGit tag ${tag} is on ${tagCommit}.\n\nAgent: none/none\nTask: none\n`);
         mut("git", ["-C", wt, "add", "--", ...sigFiles]);
         mut("git", ["-C", wt, "commit", "-s", "-F", commitMsg], { interactive: true });
         mut("git", ["-C", wt, "push", remote, `HEAD:refs/heads/${branch}`], { interactive: true });
@@ -328,7 +346,18 @@ export function signProtocol(args: SignArgs, deps: Deps): number {
   }
 }
 
-export function prBody(v: string, sha: string, tag: string, commit: string, files: string[], currentVersion: string): string {
+export function prBody(
+  v: string,
+  sha: string,
+  tag: string,
+  commit: string,
+  files: string[],
+  currentVersion: string,
+  opts: { custodial?: boolean } = {},
+): string {
+  const intro = opts.custodial
+    ? `Custodial minisign signature for protocol v${v}`
+    : `Owner's minisign signature for protocol v${v}`;
   return `## Record
 
 \`\`\`
@@ -360,7 +389,7 @@ none
 
 ## Summary
 
-Owner's minisign signature for protocol v${v} (\`protocol/versions/protocol-v${v}.txt\`, sha256 \`${sha}\`), made with
+${intro} (\`protocol/versions/protocol-v${v}.txt\`, sha256 \`${sha}\`), made with
 \`bun run sign-protocol ${v}\`. Adds ${files.map((f) => `\`${f}\``).join(" and ")}. The SSH-signed tag \`${tag}\` is on
 \`${commit}\`. Check: \`minisign -Vm protocol/versions/protocol-v${v}.txt -p protocol/shrincs-protocol.pub\`.
 `;

@@ -43,6 +43,7 @@ platform:
   - "orchestrator/**"
   - "checker/**"
   - "scripts/**"
+  - "bin/**"
   - "tests/**"
   - "crosstest/harness/**"
   - "infra/**"

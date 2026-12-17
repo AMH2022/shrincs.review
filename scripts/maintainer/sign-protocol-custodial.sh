@@ -52,24 +52,44 @@ for tool in aws minisign git shred bun; do
 done
 [ -f "$allowed" ] || { say "missing $allowed"; exit 4; }
 
+base="${SIGN_TMPFS:-${XDG_RUNTIME_DIR:-/dev/shm}}"
+[ -d "$base" ] || { say "tmpfs directory $base does not exist (set SIGN_TMPFS)"; exit 4; }
+fstype="$(stat -f -c %T "$base" 2>/dev/null || echo unknown)"
+case "$fstype" in tmpfs|ramfs) ;; *) say "refusing: $base is $fstype, not tmpfs; secrets must never touch a disk (set SIGN_TMPFS)"; exit 4 ;; esac
+
 # The text being signed must not name a different key than the one signing it.
-text="$repo/protocol/versions/protocol-v$version.txt"
-[ -f "$text" ] || text="$repo/protocol/protocol.txt"
-grep -q "^Version: $version\$" "$text" || { say "no protocol text for $version (protocol/versions/protocol-v$version.txt or protocol/protocol.txt)"; exit 4; }
-current_id="$(grep -A2 '"status": "current"' -B4 "$repo/protocol/signing-keys.json" | sed -n 's/.*"key_id": "\([0-9A-F]\{16\}\)".*/\1/p' | head -1)"
+# In a git checkout, read from origin/main (matching sign-protocol) instead of a potentially stale working tree.
+if [ -e "$repo/.git" ]; then
+  remote="${SIGN_REMOTE:-origin}"
+  base_ref="${SIGN_BASE:-main}"
+  ref="$remote/$base_ref"
+  if [ "$dry" = 0 ]; then
+    git -C "$repo" fetch --quiet "$remote" "$base_ref" || { say "failed to fetch $ref"; exit 4; }
+  else
+    say "[dry-run] reading $ref without fetching; it may be stale"
+  fi
+  text_content="$(git -C "$repo" show "$ref:protocol/versions/protocol-v$version.txt" 2>/dev/null || git -C "$repo" show "$ref:protocol/protocol.txt" 2>/dev/null || true)"
+  [ -n "$text_content" ] || { say "no protocol text for $version at $ref (protocol/versions/protocol-v$version.txt or protocol/protocol.txt)"; exit 4; }
+  keys_content="$(git -C "$repo" show "$ref:protocol/signing-keys.json" 2>/dev/null || true)"
+  [ -n "$keys_content" ] || { say "missing protocol/signing-keys.json at $ref"; exit 4; }
+else
+  text="$repo/protocol/versions/protocol-v$version.txt"
+  [ -f "$text" ] || text="$repo/protocol/protocol.txt"
+  [ -f "$text" ] || { say "no protocol text for $version (protocol/versions/protocol-v$version.txt or protocol/protocol.txt)"; exit 4; }
+  text_content="$(cat "$text")"
+  [ -f "$repo/protocol/signing-keys.json" ] || { say "missing protocol/signing-keys.json"; exit 4; }
+  keys_content="$(cat "$repo/protocol/signing-keys.json")"
+fi
+grep -q "^Version: $version\$" <<< "$text_content" || { say "no protocol text for $version (protocol/versions/protocol-v$version.txt or protocol/protocol.txt)"; exit 4; }
+current_id="$(grep -A2 '"status": "current"' -B4 <<< "$keys_content" | sed -n 's/.*"key_id": "\([0-9A-F]\{16\}\)".*/\1/p' | head -1)"
 [ -n "$current_id" ] || { say "no current key in protocol/signing-keys.json"; exit 4; }
-named_ids="$(sed -n '1,/^PART 0\./p' "$text" | tr '\n' ' ' | grep -oE 'key ID +[0-9A-F]{16}' | grep -oE '[0-9A-F]{16}' | sort -u || true)"
+named_ids="$(sed -n '1,/^PART 0\./p' <<< "$text_content" | tr '\n' ' ' | grep -oE 'key ID +[0-9A-F]{16}' | grep -oE '[0-9A-F]{16}' | sort -u || true)"
 for id in $named_ids; do
   if [ "$id" != "$current_id" ]; then
     if [ "$accept_mismatch" = 1 ]; then say "WARNING: protocol $version names key ID $id; signing with $current_id (--accept-text-key-mismatch)."
     else say "refusing: protocol $version names minisign key ID $id, but the current key is $current_id. Sign this version with the key it names, or release a version whose text names $current_id (owner decision; ADR 0028)."; exit 4; fi
   fi
 done
-
-base="${SIGN_TMPFS:-${XDG_RUNTIME_DIR:-/dev/shm}}"
-[ -d "$base" ] || { say "tmpfs directory $base does not exist (set SIGN_TMPFS)"; exit 4; }
-fstype="$(stat -f -c %T "$base" 2>/dev/null || echo unknown)"
-case "$fstype" in tmpfs|ramfs) ;; *) say "refusing: $base is $fstype, not tmpfs; secrets must never touch a disk (set SIGN_TMPFS)"; exit 4 ;; esac
 
 dir="$(mktemp -d "$base/shrincs-sign.XXXXXX")"
 cleanup() {
@@ -97,6 +117,7 @@ export GIT_CONFIG_COUNT=3
 export GIT_CONFIG_KEY_0=gpg.format GIT_CONFIG_VALUE_0=ssh
 export GIT_CONFIG_KEY_1=user.signingkey GIT_CONFIG_VALUE_1="$skey"
 export GIT_CONFIG_KEY_2=gpg.ssh.allowedSignersFile GIT_CONFIG_VALUE_2="$allowed"
+export SIGN_PROTOCOL_CUSTODIAL=1
 
 args=("$version" --key "$mkey")
 [ "$dry" = 1 ] && args+=(--dry-run)

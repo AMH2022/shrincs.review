@@ -56,7 +56,12 @@ if [ -n "$MAX_AGE" ] && [ -f "$OUT" ] && [ -n "$(find "$OUT" -mmin "-$MAX_AGE" 2
 fi
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+tmp_out=""
+cleanup() {
+  rm -rf "$TMP"
+  if [ -n "$tmp_out" ]; then rm -f "$tmp_out"; fi
+}
+trap cleanup EXIT
 : > "$TMP/all.jsonl"
 
 # One page, tried again after a wait that doubles. Any failed call counts: 502 and 503, a secondary rate limit,
@@ -93,8 +98,10 @@ jq -sc 'unique_by(.number) | .[]' "$TMP/all.jsonl" > "$TMP/out.jsonl"
 jq -sr '"pr-inventory: \(length) pull requests (\(group_by(.kind) | map("\(.[0].kind) \(length)") | join(", ")))"' "$TMP/out.jsonl" >&2
 
 if [ -n "$OUT" ]; then
-  cp "$TMP/out.jsonl" "$OUT.tmp.$$"
-  mv "$OUT.tmp.$$" "$OUT"
+  tmp_out="$(mktemp "$(dirname "$OUT")/.pr-inventory.XXXXXX")"
+  cp "$TMP/out.jsonl" "$tmp_out"
+  mv "$tmp_out" "$OUT"
+  tmp_out=""
 else
   cat "$TMP/out.jsonl"
 fi
