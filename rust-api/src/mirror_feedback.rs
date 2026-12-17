@@ -9,13 +9,24 @@
 //!   task opens, or the open one is named.
 use crate::{
     audit::{AuditInput, append_audit},
-    checker::{derive::is_finding_id, envelope::{envelope, new_boundary}, mirrors::{MirrorSignal, is_authoritative_mirror_tier, load_mirrors, parse_mirror_signals}, replenish::MirrorUtility, text::neutralize},
+    checker::{
+        derive::is_finding_id,
+        envelope::{envelope, new_boundary},
+        loader::read_content,
+        mirrors::{MirrorSignal, is_authoritative_mirror_tier, load_mirrors, parse_mirror_signals},
+        model::RepoContent,
+        replenish::MirrorUtility,
+        text::neutralize,
+        yaml,
+    },
     context::Ctx, db::number, implementers::{is_implementer, trigger_second_look_from_mirror}, js, people::is_maintainer, util::{Object, Res, invalid, parse_json_or},
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
+use parking_lot::Mutex;
+use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 const MAX_FEEDBACK_BODY: usize = 16_000;
 
@@ -234,15 +245,21 @@ fn entry(ctx: &Ctx, r: &MirrorFeedbackRow, boundary: &str) -> Value {
     })
 }
 
+/// The effective mirror classification of a finding, and the row that produced it.
+fn resolve_classification_row<'a>(rows: impl IntoIterator<Item = &'a MirrorFeedbackRow>) -> Option<(Value, &'a MirrorFeedbackRow)> {
+    let classifying: Vec<&MirrorFeedbackRow> = rows.into_iter().filter(|r| r.usefulness.is_some() || r.disposition.is_some() || r.severity_signal.is_some()).collect();
+    let chosen = classifying.iter().find(|r| r.authoritative == 1).or_else(|| classifying.iter().find(|r| r.actor_tier == "trusted"))?;
+    let value = json!({
+        "finding_id": chosen.finding_id, "authoritative": chosen.authoritative == 1, "actor_tier": chosen.actor_tier, "actor_login": chosen.actor_login, "usefulness": chosen.usefulness,
+        "disposition": chosen.disposition, "severity_signal": chosen.severity_signal, "second_look_task": chosen.second_look_task, "at": chosen.created_at,
+    });
+    Some((value, chosen))
+}
+
 /// The effective mirror classification of a finding, or null: the latest entry of someone with final say, and without one the
 /// latest `trusted` one, with `authoritative: false`.
 fn resolve_classification<'a>(rows: impl IntoIterator<Item = &'a MirrorFeedbackRow>) -> Value {
-    let classifying: Vec<&MirrorFeedbackRow> = rows.into_iter().filter(|r| r.usefulness.is_some() || r.disposition.is_some() || r.severity_signal.is_some()).collect();
-    let chosen = classifying.iter().find(|r| r.authoritative == 1).or_else(|| classifying.iter().find(|r| r.actor_tier == "trusted"));
-    chosen.map_or(Value::Null, |r| json!({
-        "finding_id": r.finding_id, "authoritative": r.authoritative == 1, "actor_tier": r.actor_tier, "actor_login": r.actor_login, "usefulness": r.usefulness, "disposition": r.disposition,
-        "severity_signal": r.severity_signal, "second_look_task": r.second_look_task, "at": r.created_at,
-    }))
+    resolve_classification_row(rows).map_or(Value::Null, |(v, _)| v)
 }
 
 /// Full enveloped mirror view for a finding (for the work packet, MCP `get` and auto-review). `boundary`: None draws one.
@@ -261,31 +278,101 @@ pub fn mirror_snapshot_data(ctx: &Ctx) -> Res<Value> {
     Ok(json!({ "publications": publications, "feedback": feedback }))
 }
 
-/// Resolved classifications by finding, and how many of each usefulness by the key of the mirror.
+/// Resolved classifications by finding, and how many of each usefulness by resolved target pin key.
 #[derive(Default)]
 pub struct MirrorLearning {
     pub by_finding: IndexMap<String, Value>,
     pub utility_by_pin_key: IndexMap<String, MirrorUtility>,
 }
 
+/// `PIN-R4-bip-src` -> `bip-src`, `PIN-EXT-foo` -> `foo`.
+fn strip_pin_prefix(pin: &str) -> &str {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-(?:R[0-9]+|EXT)-").unwrap());
+    PREFIX.find(pin).map_or(pin, |m| &pin[m.end()..])
+}
+
+/// Cached `mirror_key -> [pin_key, ...]` map built from `config/mirrors.yaml` + `repo.pins`, keyed by `repo_root`.
+#[derive(Default)]
+struct MirrorPinKeyCache(Mutex<HashMap<String, HashMap<String, Vec<String>>>>);
+
+fn load_mirror_pin_key_map(root: &Path, repo: Option<&RepoContent>) -> HashMap<String, Vec<String>> {
+    let Ok(bytes) = read_content(root, "config/mirrors.yaml") else { return HashMap::new() };
+    let Ok(raw) = yaml::parse(&js::from_utf8(&bytes)) else { return HashMap::new() };
+    let Some(mirrors) = raw.get("mirrors").and_then(Value::as_array) else { return HashMap::new() };
+    let mut by_mirror = HashMap::new();
+    for m in mirrors {
+        let Some(key) = m.get("key").and_then(Value::as_str).map(js::trim).filter(|k| !k.is_empty()) else { continue };
+        let mut pin_keys: IndexSet<String> = IndexSet::new();
+        if let Some(pk) = m.get("pin_key").and_then(Value::as_str).map(js::trim).filter(|k| !k.is_empty()) {
+            pin_keys.insert(strip_pin_prefix(pk).to_owned());
+        }
+        if let Some(extra) = m.get("extra_pin_keys").and_then(Value::as_array) {
+            for item in extra {
+                if let Some(pk) = item.as_str().map(js::trim).filter(|k| !k.is_empty()) {
+                    pin_keys.insert(strip_pin_prefix(pk).to_owned());
+                }
+            }
+        }
+        if let (Some(repo), Some(src)) = (repo, m.get("source_repo").and_then(Value::as_str).map(js::trim).filter(|s| !s.is_empty())) {
+            for pin in &repo.pins {
+                if pin.str("repo").is_some_and(|r| r.eq_ignore_ascii_case(src)) {
+                    let pk = pin.str("key").map(js::trim).filter(|k| !k.is_empty()).unwrap_or_else(|| strip_pin_prefix(pin.id()));
+                    if !pk.is_empty() {
+                        pin_keys.insert(pk.to_owned());
+                    }
+                }
+            }
+        }
+        if !pin_keys.is_empty() {
+            by_mirror.insert(key.to_owned(), pin_keys.into_iter().collect());
+        }
+    }
+    by_mirror
+}
+
+fn mirror_pin_key_map(ctx: &Ctx) -> HashMap<String, Vec<String>> {
+    let root_str = &*ctx.repo_root;
+    if let Some(repo) = ctx.repo.as_deref() {
+        let cache = repo.memo.get(MirrorPinKeyCache::default);
+        let mut guard = cache.0.lock();
+        if let Some(hit) = guard.get(root_str) {
+            return hit.clone();
+        }
+        let built = load_mirror_pin_key_map(Path::new(root_str), Some(repo));
+        guard.insert(root_str.to_owned(), built.clone());
+        return built;
+    }
+    load_mirror_pin_key_map(Path::new(root_str), None)
+}
+
+fn resolve_target_pin_keys(by_mirror: &HashMap<String, Vec<String>>, mirror_key: &str) -> Vec<String> {
+    if let Some(keys) = by_mirror.get(mirror_key).filter(|k| !k.is_empty()) {
+        return keys.clone();
+    }
+    vec![strip_pin_prefix(mirror_key).to_owned()]
+}
+
 pub fn mirror_learning_index(ctx: &Ctx) -> Res<MirrorLearning> {
     let rows = all_feedback(ctx)?;
+    if rows.is_empty() {
+        return Ok(MirrorLearning::default());
+    }
+    let by_mirror = mirror_pin_key_map(ctx);
     let mut grouped: IndexMap<&str, Vec<&MirrorFeedbackRow>> = IndexMap::new();
     for r in &rows {
         grouped.entry(&r.finding_id).or_default().push(r);
     }
     let mut out = MirrorLearning::default();
     for (finding, list) in grouped {
-        let resolved = resolve_classification(list.iter().copied());
-        if resolved.is_null() {
-            continue;
-        }
-        let stats = out.utility_by_pin_key.entry(list[0].mirror_key.clone()).or_default();
-        match resolved["usefulness"].as_str() {
-            Some("useful") => stats.useful += 1,
-            Some("not-useful") => stats.not_useful += 1,
-            Some("needs-info") => stats.needs_info += 1,
-            _ => {}
+        let Some((resolved, chosen)) = resolve_classification_row(list.iter().copied()) else { continue };
+        for pin_key in resolve_target_pin_keys(&by_mirror, &chosen.mirror_key) {
+            let stats = out.utility_by_pin_key.entry(pin_key).or_default();
+            match resolved["usefulness"].as_str() {
+                Some("useful") => stats.useful += 1,
+                Some("not-useful") => stats.not_useful += 1,
+                Some("needs-info") => stats.needs_info += 1,
+                _ => {}
+            }
         }
         out.by_finding.insert(finding.to_owned(), resolved);
     }

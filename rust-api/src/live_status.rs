@@ -3,7 +3,7 @@
 //! (never reads sessions, operator_audit, implementer_reservations, report notes, or raw errors).
 use crate::{
     autoreview::{DEFAULT_MAX_IN_FLIGHT, limits, runtime}, bugreport::BUGS_PER_DAY, checker::{derive::derive_all, follow_ups::follow_up_leads, model::{RecordFile, RepoContent}}, context::Ctx,
-    controls::{mode, pauses}, db::{Args, FromRow}, internal::queue_snapshot, js, leases::{LeaseRow, effective_last_heartbeat_at, stuck_state}, questions::queue_policy, release::release_version, snapshot::protocol_info,
+    controls::{mode, pauses}, db::{Args, FromRow}, internal::queue_snapshot, js, latch::OneMaker, leases::{LeaseRow, effective_last_heartbeat_at, stuck_state}, questions::queue_policy, release::release_version, snapshot::protocol_info,
     task_catalog::Loose, tasks::{all_merged_slots, all_slot_counts, derive_ctx, live_state}, util::{DAY, HOUR, MIN, Ms, Res, iso}, window::{task_window, window_status},
 };
 use parking_lot::Mutex;
@@ -619,15 +619,24 @@ fn recent_events(ctx: &Ctx) -> Res<Vec<Value>> {
     }).collect())
 }
 
-struct Memoized(Mutex<Option<(Ms, Arc<[u8]>)>>);
+#[derive(Default)]
+struct Memoized {
+    cached: Mutex<Option<(Ms, Arc<[u8]>)>>,
+    maker: OneMaker,
+}
 
-/// The JSON of GET /api/v1/status/live, memoized for 2 s, and made again when the clock moves backwards (in tests).
+/// The JSON of GET /api/v1/status/live, memoized for 2 s with single-flight coalescing so concurrent polls share
+/// one build without holding reader connections, and made again when the clock moves backwards (in tests).
 pub fn live_status_bytes(ctx: &Ctx) -> Res<Arc<[u8]>> {
-    let (now, memo) = (ctx.now(), ctx.app.state.get(|| Memoized(Mutex::new(None))));
-    if let Some((_, body)) = memo.0.lock().as_ref().filter(|(at, _)| (0..TTL).contains(&(now - at))) {
-        return Ok(body.clone());
-    }
-    let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&live_status_object(ctx)?)).into();
-    *memo.0.lock() = Some((now, body.clone()));
-    Ok(body)
+    let memo = ctx.app.state.get(Memoized::default);
+    let kept = || {
+        let now = ctx.now();
+        memo.cached.lock().as_ref().filter(|(at, _)| (0..TTL).contains(&(now - at))).map(|(_, body)| body.clone())
+    };
+    memo.maker.get(ctx, "live status", kept, || {
+        let now = ctx.now();
+        let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&live_status_object(ctx)?)).into();
+        *memo.cached.lock() = Some((now, body.clone()));
+        Ok(body)
+    })
 }

@@ -1,7 +1,7 @@
 //! The public catalog: `taskPublic`, `readTaskCatalog`, `readTaskSummaries`, `allTasksPublic` and the
 //! queries they share. The rest is in tasks.rs.
 use crate::{
-    context::Ctx, db::FromRow, snapshot_build::Rows, graveyard_mission::is_misalignment_task, guardrail::{GuardrailPolicy, guardrail_policy, held_by_releases, is_guardrail_held}, implementers::is_focus_lab_task, js,
+    context::Ctx, db::{Args, FromRow, number}, snapshot_build::Rows, graveyard_mission::is_misalignment_task, guardrail::{GuardrailPolicy, guardrail_policy, held_by_releases, is_guardrail_held}, implementers::is_focus_lab_task, js,
     tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, TaskRow, answered_in_catalog, live_state, single_answer_kinds, task_display_title, withheld},
     util::{Object, Res, parse_json_or}, window::task_window,
 };
@@ -394,31 +394,91 @@ pub fn all_tasks_public(ctx: &Ctx, backlog: bool) -> Res<Vec<Object>> {
     tasks.iter().map(|t| public(ctx, t, &pre)).collect()
 }
 
-/// Public task catalog page with filters and pagination applied before projection of the returned rows: how many tasks pass the
-/// filters, and those of the page.
+/// Public task catalog page with SQL pushdown for static/indexed filters (`kind`, `campaign`, `min_priority`,
+/// `base_state`, `backlog`, `available_at`) and pagination applied before projection of the returned rows:
+/// how many tasks pass the filters, and those of the page.
 pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize, Vec<Object>)> {
     let window = task_window(ctx).enabled;
-    let tasks = ctx.db.all::<CatalogRow>(&format!("SELECT {CATALOG_COLUMNS} FROM tasks ORDER BY id"), [])?;
+    let now_iso = ctx.now_iso();
+    let set = |v: &'_ Option<String>| v.clone().filter(|v| !v.is_empty());
+    let (kind, wanted, campaign) = (set(&query.kind), set(&query.state), set(&query.campaign));
+    if query.claimable && wanted.as_deref().is_some_and(|w| w != "open") {
+        return Ok((0, vec![]));
+    }
+    if query.min_priority.is_some_and(|m| m.is_nan() || m == f64::INFINITY) {
+        return Ok((0, vec![]));
+    }
+    let review_kinds = if query.claimable { ctx.policy.strings(&["leases", "review_kinds"]) } else { vec![] };
+    if query.claimable && kind.as_ref().is_some_and(|k| review_kinds.contains(k)) {
+        return Ok((0, vec![]));
+    }
+    let mut args = Args::default();
+    let mut clauses: Vec<String> = vec![];
+    if let Some(k) = &kind {
+        clauses.push(format!("kind = {}", args.put(k.clone())));
+    }
+    if let Some(c) = &campaign {
+        clauses.push(format!("campaign = {}", args.put(c.clone())));
+    }
+    if let Some(min) = query.min_priority.filter(|m| m.is_finite()) {
+        // In SQLite ordering INTEGER/REAL < TEXT, so `priority >= ?` filters numeric rows below `min` in SQL
+        // while still letting legacy TEXT priority rows reach the exact `js::to_number` check below.
+        clauses.push(format!("priority >= {}", args.put(number(min))));
+    }
+    if query.claimable {
+        clauses.push("base_state = 'open'".into());
+        if window {
+            clauses.push("backlog = 0".into());
+        }
+        clauses.push(format!("available_at <= {}", args.put(now_iso.clone())));
+        if !review_kinds.is_empty() {
+            clauses.push(format!("kind NOT IN {}", args.list(review_kinds)));
+        }
+    } else if let Some(w) = &wanted {
+        match w.as_str() {
+            "open" => {
+                clauses.push("base_state = 'open'".into());
+                if window {
+                    clauses.push("backlog = 0".into());
+                }
+            }
+            "backlog" => {
+                if window {
+                    clauses.push("((base_state = 'open' AND backlog = 1) OR base_state = 'backlog')".into());
+                } else {
+                    clauses.push("base_state = 'backlog'".into());
+                }
+            }
+            "full" | "awaiting-outcome" | "done" => {
+                let p = args.put(w.clone());
+                if window {
+                    clauses.push(format!("((base_state = 'open' AND backlog = 0) OR base_state = {p})"));
+                } else {
+                    clauses.push(format!("base_state IN ('open', {p})"));
+                }
+            }
+            _ => {
+                clauses.push(format!("base_state = {}", args.put(w.clone())));
+            }
+        }
+    }
+    let where_sql = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+    let tasks = ctx.db.all::<CatalogRow>(&format!("SELECT {CATALOG_COLUMNS} FROM tasks {where_sql} ORDER BY id"), args.params())?;
     if tasks.is_empty() {
         return Ok((0, vec![]));
     }
-    let pre = list_preload(ctx, window, &tasks)?;
-    let now_iso = ctx.now_iso();
+    let pre = if wanted.is_none() && !query.claimable && query.compact {
+        Preload { window, occupancy: Some(read_all_occupancy(ctx)?), ..Default::default() }
+    } else {
+        list_preload(ctx, window, &tasks)?
+    };
     let nobody = Occupancy::default();
-    let set = |v: &'_ Option<String>| v.clone().filter(|v| !v.is_empty());
-    let (kind, wanted, campaign) = (set(&query.kind), set(&query.state), set(&query.campaign));
     let passes = |t: &CatalogRow| -> Res<bool> {
-        if kind.as_ref().is_some_and(|k| *k != t.task.kind) {
-            return Ok(false);
-        }
         if let Some(min) = query.min_priority {
             let priority = match &t.priority { Loose::Number(n) => *n, Loose::Text(s) => js::to_number(s) };
             if !priority.is_finite() || priority < min {
                 return Ok(false);
             }
-        }
-        if campaign.as_ref().is_some_and(|c| t.task.campaign.as_deref() != Some(c.as_str())) {
-            return Ok(false);
         }
         if wanted.is_none() && !query.claimable {
             return Ok(true);
