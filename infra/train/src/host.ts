@@ -169,8 +169,16 @@ export const hygieneVerdictLayer = (fn: string, repo: string) =>
         prs: ReadonlyArray<{ readonly number: number; readonly head_sha: string }>,
         batchId: string,
       ) {
+        const deduped: { readonly number: number; readonly head_sha: string }[] = [];
+        const seen = new Set<string>();
+        for (const p of prs) {
+          const k = `${p.number}:${p.head_sha}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          deduped.push(p);
+        }
         const chunks: ReadonlyArray<{ readonly number: number; readonly head_sha: string }>[] = [];
-        for (let i = 0; i < prs.length; i += 10) chunks.push(prs.slice(i, i + 10));
+        for (let i = 0; i < deduped.length; i += 10) chunks.push(deduped.slice(i, i + 10));
 
         const chunkResults = yield* Effect.forEach(
           chunks.map((chunk, i) => [chunk, i] as const),
@@ -774,6 +782,42 @@ export const backoffPassFailures = <E, R>(
     ),
   );
 
+/** Hard bound on `StatusBook.prs` entries retained in memory across long-lived daemon runs. */
+export const MAX_BOOK_PRS = 20_000;
+const STATUS_BOOK_FINAL_TTL_MS = 24 * 3600_000;
+
+/**
+ * Bound `StatusBook.prs` by removing expired final states (>24 h), open-PR entries no longer in `activePrs`,
+ * and oldest entries beyond `maxEntries`.
+ */
+export function pruneStatusBook(
+  book: StatusBook,
+  activePrs: ReadonlySet<number>,
+  nowMs: number,
+  maxEntries = MAX_BOOK_PRS,
+): number {
+  let removed = 0;
+  for (const [num, entry] of book.prs) {
+    if (entry.state === "eligible" || entry.state === "skipped") {
+      if (!activePrs.has(num)) {
+        book.prs.delete(num);
+        removed++;
+      }
+    } else if (nowMs - Date.parse(entry.at) >= STATUS_BOOK_FINAL_TTL_MS) {
+      book.prs.delete(num);
+      removed++;
+    }
+  }
+  if (book.prs.size > maxEntries) {
+    for (const num of book.prs.keys()) {
+      book.prs.delete(num);
+      removed++;
+      if (book.prs.size <= maxEntries) break;
+    }
+  }
+  return removed;
+}
+
 export const runDaemon = (env: Record<string, string | undefined> = process.env) =>
   Effect.gen(function* () {
     const cfg = yield* readHostConfig(env);
@@ -833,10 +877,14 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
                   Effect.provideService(TrainGit.Service, git),
                 );
                 const tree = join(cfg.workDir, "batch-current");
+                const baseDir = join(cfg.workDir, "base");
                 const manifests = yield* manifestPaths(batch.tip).pipe(
                   Effect.provideService(TrainGit.Service, git),
                 );
-                yield* materializeIncremental(cfg.mirrorDir, batch.tip, tree, d, manifests, env);
+                yield* materializeIncremental(cfg.mirrorDir, batch.tip, tree, d, manifests, env, {
+                  baseDir,
+                  baseSha: batch.base,
+                });
                 const ctx = yield* fetchContextIndex(cfg.taskApiBase, contextFile, cfg.httpsProxy);
                 return yield* askChecker(cfg.checkerSocket, { tree, context: ctx });
               }),
@@ -924,12 +972,16 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
               });
 
               const finishedMs = yield* Clock.currentTimeMillis;
-              for (const [num, v] of yield* train.verdicts()) {
+              const liveVerdicts = yield* train.verdicts();
+              const activePrs = new Set<number>();
+              for (const [num, v] of liveVerdicts) {
+                activePrs.add(num);
                 const prev = book.prs.get(num);
                 if (!prev || prev.state === "eligible" || prev.state === "skipped") {
                   book.set(num, v.ok ? { state: "eligible", head: v.headOid } : { state: "skipped", reason: v.skip }, finishedMs);
                 }
               }
+              pruneStatusBook(book, activePrs, finishedMs);
               return { r, eligible, skips, finishedMs, graphqlRemaining: ghStats.lastRate?.remaining };
             }),
           );

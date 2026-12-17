@@ -1020,6 +1020,55 @@ describe("merge-queue", () => {
     expect(calls.enqueued.map((e) => e.pullRequestId).sort()).toEqual(["PR_3", "PR_4"]);
     // PR 1 was screened from the listing alone: no check-run read for its head.
     expect(checksSpy.mock.calls.map((c) => c[0])).not.toContain(sha(1));
+    // PR 2 (>5 files) was also short-circuited in consider() via listPullFiles before reading check runs!
+    expect(checksSpy.mock.calls.map((c) => c[0])).not.toContain(sha(2));
+  });
+
+  it("handOffRecordsToTrain short-circuits record-only webhooks early in consider() before checks, queue history, second getPull, or secondLook", async () => {
+    const rec = pr(1, { mergeable: null, files: ["graveyard/GRV-021759.md"] });
+    const nonRecOnRecordBranch = pr(2, { files: ["baseline/check.md"] });
+    const platformBranch = pr(3, {
+      head: { sha: sha(3), ref: "m/platform-fix" },
+      files: ["graveyard/GRV-021760.md"],
+      checks: [{ id: 30, name: "shrincs-gate", head_sha: sha(3), status: "completed", conclusion: "failure", app: { slug: "shrincs-review-bot" } }],
+    });
+    const hugeIncomplete = pr(4, { files: ["graveyard/GRV-021761.md"], changed_files: 5000 });
+    const { mq, deps, calls } = setup([rec, nonRecOnRecordBranch, platformBranch, hugeIncomplete], { handOffRecordsToTrain: true, pageSize: 10 });
+
+    const getPullSpy = vi.spyOn(deps.github, "getPull");
+    const filesSpy = vi.spyOn(deps.github, "listPullFiles");
+    const checksSpy = vi.spyOn(deps.github, "listCheckRunsForRef");
+    const historySpy = vi.spyOn(deps.github, "getQueueHistory");
+
+    // 1. Record-only webhook: ONLY 1 getPull + 1 listPullFiles (2 calls total), 0 check/history/second-getPull/secondLook!
+    const rRec = await mq.run({ kind: "check_run.completed", pr: { number: 1 } });
+    expect(rRec.skipped[1]).toBe("train");
+    expect(rRec.enqueued).toEqual([]);
+    expect(rRec.calls).toBe(2);
+    expect(getPullSpy).toHaveBeenCalledTimes(1);
+    expect(filesSpy).toHaveBeenCalledTimes(1);
+    expect(checksSpy).not.toHaveBeenCalled();
+    expect(historySpy).not.toHaveBeenCalled();
+    expect(calls.sleeps).toEqual([]);
+
+    // 2. Non-record PR on a non-m/ branch still enqueues and reuses earlyFiles (listPullFiles called only once).
+    getPullSpy.mockClear();
+    filesSpy.mockClear();
+    checksSpy.mockClear();
+    historySpy.mockClear();
+    const rNonRec = await mq.run({ kind: "check_run.completed", pr: { number: 2 } });
+    expect(rNonRec.enqueued).toEqual([2]);
+    expect(filesSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Platform m/* branch does NOT call listPullFiles early when its gate is red.
+    filesSpy.mockClear();
+    const rPlat = await mq.run({ kind: "check_run.completed", pr: { number: 3 } });
+    expect(rPlat.skipped[3]).toBe("gate-failed");
+    expect(filesSpy).not.toHaveBeenCalled();
+
+    // 4. Incomplete file listing (>3000 changed_files) does NOT falsely short-circuit as "train".
+    const rHuge = await mq.run({ kind: "check_run.completed", pr: { number: 4 } });
+    expect(rHuge.skipped[4]).toBe("files-incomplete");
   });
 
   it("refuses DIRECT_MERGE_RECORDS together with HAND_OFF_RECORDS_TO_TRAIN, and maps the flag", () => {

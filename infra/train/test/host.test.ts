@@ -29,10 +29,12 @@ import {
   MAX_RECEIVES,
   MAX_STALE_RECEIVES,
   prsFromEvents,
+  pruneStatusBook,
   readHostConfig,
   STALE_MARGIN_MS,
   withLockHeartbeat,
 } from "../src/host.ts";
+import { StatusBook } from "../src/publish.ts";
 import { CAUSE_SUMMARY_MAX, causeSummary, flatJsonLogger } from "../src/log.ts";
 import { GitHubGraphQLError } from "../src/github.ts";
 import { Train, TrainStateError, VerdictProvider } from "../src/train.ts";
@@ -412,5 +414,54 @@ describe("host helpers (ADR 5098)", () => {
       expect(Exit.isFailure(r.exit)).toBe(true);
       expect(r.deletes).toEqual([]);
     });
+  });
+
+  it("hygieneVerdictLayer deduplicates repeated (number, head_sha) entries before invoking hygiene", async () => {
+    const sent: number[][] = [];
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.sync(() => {
+          const req = payload as { train: { prs: { number: number }[] } };
+          const nums = req.train.prs.map((p) => p.number);
+          sent.push(nums);
+          return { verdicts: nums.map((n) => ({ number: n, conclusion: "success", reasons: ["ok"] })) } as never;
+        }),
+    });
+    const sha = "a".repeat(40);
+    const v = await Effect.runPromise(
+      Effect.gen(function* () {
+        const provider = yield* VerdictProvider;
+        return yield* provider.evaluate(
+          [
+            { number: 1, head_sha: sha },
+            { number: 2, head_sha: sha },
+            { number: 1, head_sha: sha },
+          ],
+          "train-dedup",
+        );
+      }).pipe(Effect.provide(hygieneVerdictLayer("h", "o/r").pipe(Layer.provide(awsLayer)))),
+    );
+    expect(sent).toEqual([[1, 2]]);
+    expect(v.size).toBe(2);
+  });
+
+  it("pruneStatusBook drops closed open-PR entries, expired final states, and entries above maxEntries", () => {
+    const book = new StatusBook();
+    const now = Date.parse("2026-12-17T12:00:00Z");
+    const dayMs = 24 * 3600_000;
+    book.set(1, { state: "eligible", head: "a".repeat(40) }, now - 1000);
+    book.set(2, { state: "skipped", reason: "gate-pending" }, now - 1000);
+    book.set(3, { state: "eligible", head: "b".repeat(40) }, now - 1000); // closed externally
+    book.set(4, { state: "merged", tip: "c".repeat(40) }, now - dayMs - 1); // expired (>24h)
+    book.set(5, { state: "dropped", reason: "conflict" }, now - 1000); // fresh final state
+
+    const removed = pruneStatusBook(book, new Set([1, 2]), now);
+    expect(removed).toBe(2);
+    expect([...book.prs.keys()].sort((a, b) => a - b)).toEqual([1, 2, 5]);
+
+    // Hard cap evicts oldest entries when exceeded
+    const capped = pruneStatusBook(book, new Set([1, 2]), now, 2);
+    expect(capped).toBe(1);
+    expect([...book.prs.keys()]).toEqual([2, 5]);
   });
 });

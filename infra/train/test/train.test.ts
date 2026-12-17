@@ -1,6 +1,6 @@
 // The merge-train cycle end to end against a local bare repository standing in for GitHub (ADR 5098).
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Cause from "effect/Cause";
@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as References from "effect/References";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
@@ -20,6 +21,7 @@ import { TrainGit } from "../src/git.ts";
 import { GitHubHttpError, TrainGitHub, type GitHubError, type RateLimit } from "../src/github.ts";
 import {
   CheckRunner,
+  createCycleVerdictMemo,
   StateSink,
   Train,
   TrainConfigService,
@@ -1062,5 +1064,211 @@ describe("Train.cycle (ADR 5098)", () => {
         expect(scanPages).toBe(5);
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("prunes stale refs/pull/* and orphaned scratch refs via update-ref --stdin while keeping active eligible and pushed refs", async () => {
+    const base = setup([1, 2]);
+    let open = [pull(1), pull(2)];
+    const mirrorDir = join(work, "mirror.git");
+    const layer = makeTrainLayer(
+      cfg("live", { maxBatch: 1, refPruneIntervalMs: 0 }),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()));
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // First cycle pushes PR 1 (now in st.pushed) and leaves PR 2 in st.eligible.
+        yield* t.cycle();
+        // Seed stale pull head/merge refs and an orphaned scratch ref in mirror.git.
+        g(mirrorDir, "update-ref", "refs/pull/991/head", base);
+        g(mirrorDir, "update-ref", "refs/pull/992/merge", base);
+        g(mirrorDir, "update-ref", "refs/shrincs-train/batch-orphaned", base);
+        g(mirrorDir, "update-ref", "refs/pull/2/head", heads.get(2)!);
+        // Next cycle runs with PR 2 still open (and PR 1 still in st.pushed, <10s old) -> prunes 991, 992, scratch.
+        open = [pull(2)];
+        yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const refs = g(mirrorDir, "for-each-ref", "--format=%(refname)").split("\n").filter(Boolean);
+    expect(refs).not.toContain("refs/pull/991/head");
+    expect(refs).not.toContain("refs/pull/992/merge");
+    expect(refs).not.toContain("refs/shrincs-train/batch-orphaned");
+    expect(refs).toContain("refs/heads/main");
+    expect(refs).toContain("refs/pull/1/head");
+    expect(refs).toContain("refs/pull/2/head");
+  });
+
+  it("runs bounded idle-window git repack (midx + bitmap) and commit-graph write, respecting gcIntervalMs", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      cfg("live", { gcIntervalMs: 6 * 3600_000 }),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()), Layer.merge(Logger.layer([capture])));
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Busy cycle pushes PR 1 -> does not run idle GC.
+        yield* t.cycle();
+        expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(0);
+
+        // Idle cycle -> runs repack + commit-graph once.
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* t.cycle();
+        expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(1);
+
+        // Another idle cycle inside gcIntervalMs -> skipped.
+        yield* TestClock.adjust(Duration.hours(1));
+        yield* t.cycle();
+        expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(1);
+
+        // Idle cycle past gcIntervalMs -> runs again.
+        yield* TestClock.adjust(Duration.hours(6));
+        yield* t.cycle();
+        expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(2);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const packFiles = readdirSync(join(mirrorDir, "objects", "pack"));
+    expect(packFiles).toContain("multi-pack-index");
+    expect(packFiles.some((f) => f.endsWith(".bitmap"))).toBe(true);
+    expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+  });
+
+  it("memoizes (pr, head_sha) verdicts within a cycle across rebuilds without caching unavailable results", async () => {
+    const calls: { number: number; head_sha: string }[][] = [];
+    let attempt = 0;
+    const memo = createCycleVerdictMemo({
+      evaluate: (prs) =>
+        Effect.sync(() => {
+          attempt++;
+          calls.push([...prs]);
+          const out = new Map<number, VerdictDecision>();
+          for (const p of prs) {
+            if (p.number === 1) out.set(1, { conclusion: "success", reasons: ["ok"] });
+            else if (p.number === 2) out.set(2, { conclusion: "failure", reasons: ["lease-expired"] });
+            else if (p.number === 3) {
+              out.set(3, attempt === 1 ? { conclusion: "unavailable", reasons: ["throttled"] } : { conclusion: "success", reasons: ["ok"] });
+            }
+          }
+          return out;
+        }),
+    });
+
+    const sha1 = "a".repeat(40);
+    const sha2 = "b".repeat(40);
+    const sha3 = "c".repeat(40);
+    const sha1New = "d".repeat(40);
+
+    const r1 = await Effect.runPromise(memo.evaluate([{ number: 1, head_sha: sha1 }, { number: 2, head_sha: sha2 }, { number: 3, head_sha: sha3 }], "b1"));
+    expect(r1.get(1)?.conclusion).toBe("success");
+    expect(r1.get(2)?.conclusion).toBe("failure");
+    expect(r1.get(3)?.conclusion).toBe("unavailable");
+
+    // Re-evaluating unchanged (1, sha1) and (2, sha2) hits cache; (3, sha3) was unavailable so it is retried; (1, sha1New) has a new SHA.
+    const r2 = await Effect.runPromise(memo.evaluate([{ number: 1, head_sha: sha1 }, { number: 2, head_sha: sha2 }, { number: 3, head_sha: sha3 }], "b2"));
+    expect(r2.get(1)?.conclusion).toBe("success");
+    expect(r2.get(3)?.conclusion).toBe("success");
+    expect(calls).toEqual([
+      [{ number: 1, head_sha: sha1 }, { number: 2, head_sha: sha2 }, { number: 3, head_sha: sha3 }],
+      [{ number: 3, head_sha: sha3 }],
+    ]);
+
+    const r3 = await Effect.runPromise(memo.evaluate([{ number: 1, head_sha: sha1New }, { number: 3, head_sha: sha3 }], "b3"));
+    expect(r3.get(1)?.conclusion).toBe("success");
+    expect(r3.get(3)?.conclusion).toBe("success");
+    expect(calls[2]).toEqual([{ number: 1, head_sha: sha1New }]);
+  });
+
+  it("post-verdict rebuild that loses another PR to a head move reuses memoized verdicts and still pushes survivors", async () => {
+    setup([1, 2, 3]);
+    const asked: number[][] = [];
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) =>
+          Effect.sync(() => {
+            asked.push(prs.map((p) => p.number));
+            return new Map<number, VerdictDecision>(
+              prs.map((p) => [
+                p.number,
+                p.number === 2
+                  ? { conclusion: "failure", reasons: ["lease-invalid"] }
+                  : { conclusion: "success", reasons: ["ok"] },
+              ]),
+            );
+          }),
+      }),
+    );
+    let checkCalls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () => Effect.sync(() => {
+          checkCalls++;
+          return passOutcome;
+        }),
+      }),
+    );
+    // PR 3 moves head right after the post-verdict rebuild (2nd check run).
+    const ghLayer = fakeGitHubLayer(() => [
+      pull(1),
+      pull(2),
+      checkCalls >= 2 ? pull(3, { headRefOid: "e".repeat(40) }) : pull(3),
+    ]);
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(makeTrainLayer(cfg("live"), ghLayer, { checks: checksLayer, verdict: verdictLayer }))),
+    );
+    expect(r.pushed?.prs).toEqual([1]);
+    // Verdict provider was called once for [1, 2, 3]; survivor PR 1 hit the intra-cycle memo after PR 3 moved!
+    expect(asked).toEqual([[1, 2, 3]]);
+  });
+
+  it("sweeps externally closed PRs out of in-memory maps on completed full scans", async () => {
+    setup([1]);
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      cfg("dry-run"),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()));
+
+    const { beforeHead, afterHead, afterEligible } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        yield* t.cycle();
+        const beforeHead = yield* t.numberForHead(heads.get(1)!);
+        // PR 1 closes externally; advance past the 30-minute full-scan window.
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(31));
+        yield* t.cycle();
+        const afterHead = yield* t.numberForHead(heads.get(1)!);
+        const afterEligible = yield* t.eligibleCount();
+        return { beforeHead, afterHead, afterEligible };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(Option.getOrUndefined(beforeHead)).toBe(1);
+    expect(Option.isNone(afterHead)).toBe(true);
+    expect(afterEligible).toBe(0);
   });
 });

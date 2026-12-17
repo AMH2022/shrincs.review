@@ -13,7 +13,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { BudgetExhaustedError, RateLimitedError } from "../lib/github.ts";
-import type { CheckRun, MergeQueueDeps, OpenPull, PullSummary, QueueRemoval } from "./ports.ts";
+import type { CheckRun, MergeQueueDeps, OpenPull, PullDetail, PullSummary, QueueRemoval } from "./ports.ts";
 
 // Matches merge_queue_schedule in infra/modules/github-app-broker/variables.tf (a test compares the two). It only
 // paces the scan rotation: one turn per scheduled scan.
@@ -86,7 +86,7 @@ export interface MergeQueueEvent {
   time?: string;
 }
 
-type QueueCandidate = PullSummary & { requireGateTag?: true };
+type QueueCandidate = (PullSummary | OpenPull | PullDetail) & { requireGateTag?: true };
 
 /** Platform PRs are merged by humans only (REQ-753); `baseline/**` is CODEOWNERS-gated but queued once approved (REQ-755). */
 export function touchesPlatform(paths: string[], isPlatformPath: (p: string) => boolean): boolean {
@@ -582,6 +582,25 @@ export class MergeQueue {
     if (p.draft) return skip("draft");
     if (p.base.ref !== c.baseRef) return skip("base");
     if (p.labels.some((l) => HOLD_LABELS.has(l.name))) return skip("held");
+    // Short-circuit train-owned record-only PRs before burning check-run, GraphQL queue-history, and second getPull
+    // calls on the shared App quota (webhooks arrive without GraphQL listing files; >5-file scan PRs lack them too).
+    let earlyFiles: Awaited<ReturnType<typeof gh.listPullFiles>> | undefined;
+    if (c.handOffRecordsToTrain && !p.head.ref.startsWith("m/")) {
+      const listingFiles = !("state" in p) && "files" in p ? p.files : undefined;
+      if (listingFiles !== undefined) {
+        if (isDirectMergeRecordFiles(listingFiles, p.head.ref)) return skip("train");
+      } else {
+        const changedFiles = "changed_files" in p ? p.changed_files : undefined;
+        const canVerifyComplete = "state" in p
+          ? changedFiles !== undefined && changedFiles > 0 && changedFiles <= 3000
+          : true;
+        if (canVerifyComplete) {
+          earlyFiles = yield* this.call(() => gh.listPullFiles(p.number));
+          const complete = changedFiles !== undefined ? earlyFiles.length >= changedFiles : earlyFiles.length < 3000;
+          if (complete && isDirectMergeRecordFiles(earlyFiles, p.head.ref)) return skip("train");
+        }
+      }
+    }
     const sha = p.head.sha;
     // One read of every check on the head: the gate, and whether any other check failed.
     const runs = yield* this.call(() => gh.listCheckRunsForRef(sha, {}));
@@ -659,7 +678,7 @@ export class MergeQueue {
       }
       return skip("not-mergeable");
     }
-    const files = yield* this.call(() => gh.listPullFiles(p.number));
+    const files = earlyFiles ?? (yield* this.call(() => gh.listPullFiles(p.number)));
     // A partial listing (GitHub stops at 3000 files) could hide a platform path: leave the PR to a human.
     if (detail.changed_files === undefined || files.length < detail.changed_files) return skip("files-incomplete");
     // A rename's old path counts too: moving a file out of a platform path changes that path.
