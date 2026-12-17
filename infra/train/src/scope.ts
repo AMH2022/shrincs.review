@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 /** `:000000 100644 0000… <blob> A`: a brand-new regular, non-executable file. */
 export const ADDED_REGULAR = /^:000000 100644 0+ [0-9a-f]+ A$/;
 export const GRAPH_PATH = /^graph\/code\/COD-[a-z0-9-]+\.md$/;
-export const EVIDENCE_PATH = /^findings\/FND-[0-9]{6,}\/evidence\/[A-Za-z0-9._/-]+$/;
+export const EVIDENCE_PATH = /^findings\/FND-[0-9]{6,}\/evidence\/[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
 export const RECORD_PATH = /^(graveyard\/GRV-[0-9]{6,}|reviews\/REV-[0-9]{6,}|findings\/coverage\/COV-(LSE-)?[0-9]{6,}|findings\/FND-[0-9]{6,}\/finding|findings\/FND-[0-9]{6,}\/reviews\/REV-[0-9]{6,})\.md$/;
 
 export class ScopeParseError extends Schema.TaggedError<ScopeParseError>()(

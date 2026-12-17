@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
@@ -148,5 +148,48 @@ describe("historyOffence when commit dates on main are out of order (2026-12-15:
 
   it("still refuses a platform file added and removed inside the PR", async () => {
     expect(Option.getOrThrow(await offence(bad))).toContain("touches site/hidden.ts");
+  });
+
+  it("enforces ADDED_REGULAR in historyOffence (rejects executable/symlink/modified record commits even when final tree is clean)", async () => {
+    // Commit 1 adds executable evidence file (100755), commit 2 chmods it back to 100644.
+    at(NEW, "checkout", "-q", "--detach", fork);
+    mkdirSync(join(skew, "findings/FND-000009/evidence"), { recursive: true });
+    writeFileSync(join(skew, "findings/FND-000009/evidence/run.sh"), "#!/bin/sh\n");
+    chmodSync(join(skew, "findings/FND-000009/evidence/run.sh"), 0o755);
+    at(NEW + 2, "add", "-A");
+    at(NEW + 2, "commit", "-qm", "add exec");
+    chmodSync(join(skew, "findings/FND-000009/evidence/run.sh"), 0o644);
+    at(NEW + 3, "add", "-A");
+    at(NEW + 3, "commit", "-qm", "fix mode");
+    const execHead = at(NEW, "rev-parse", "HEAD");
+    expect(Option.getOrThrow(await offence(execHead))).toContain("non-regular-addition findings/FND-000009/evidence/run.sh");
+
+    // Commit 1 adds symlink (120000) in evidence dir, commit 2 replaces with regular file.
+    at(NEW, "checkout", "-q", "--detach", fork);
+    mkdirSync(join(skew, "findings/FND-000010/evidence"), { recursive: true });
+    symlinkSync("/etc/passwd", join(skew, "findings/FND-000010/evidence/link.txt"));
+    at(NEW + 2, "add", "-A");
+    at(NEW + 2, "commit", "-qm", "add symlink");
+    rmSync(join(skew, "findings/FND-000010/evidence/link.txt"));
+    writeFileSync(join(skew, "findings/FND-000010/evidence/link.txt"), "plain\n");
+    at(NEW + 3, "add", "-A");
+    at(NEW + 3, "commit", "-qm", "replace symlink");
+    const symHead = at(NEW, "rev-parse", "HEAD");
+    expect(Option.getOrThrow(await offence(symHead))).toContain("non-regular-addition findings/FND-000010/evidence/link.txt");
+  });
+
+  it("TrainGit ignores HOME/.gitconfig and disables hooksPath and fsmonitor (SEC-03)", async () => {
+    const hostileHome = join(skew, "hostile-home");
+    mkdirSync(hostileHome, { recursive: true });
+    const marker = join(hostileHome, "ran");
+    writeFileSync(join(hostileHome, ".gitconfig"), `[core]\n\tfsmonitor = touch ${marker}\n\thooksPath = ${hostileHome}\n[user]\n\tname = evil\n`);
+    const git = TrainGit.make(skew, { ...process.env, HOME: hostileHome });
+    const hooksPath = (await Effect.runPromise(git.run(["config", "--get", "core.hooksPath"]))).stdout.trim();
+    const fsmonitor = (await Effect.runPromise(git.run(["config", "--get", "core.fsmonitor"]))).stdout.trim();
+    const userName = await Effect.runPromise(git.run(["config", "--get", "user.name"], { allowFail: true }));
+    expect(hooksPath).toBe("/dev/null");
+    expect(fsmonitor).toBe("false");
+    expect(userName.code).not.toBe(0);
+    expect(existsSync(marker)).toBe(false);
   });
 });

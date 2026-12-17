@@ -20,6 +20,7 @@ Environment=PATH=/opt/shrincs-train/current/bin:/usr/local/sbin:/usr/local/bin:/
 Environment=HOME=/var/lib/shrincs-validate
 Environment=CHECKER_SOCKET=/run/shrincs-train/checker.sock
 Environment=WORK_DIR=/var/lib/shrincs-train/work
+Environment=CONTEXT_DIR=/var/lib/shrincs-train/context
 Environment=NODE_ENV=test
 Environment=SHRINCS_VALIDATE_CACHE=1
 Environment=SHRINCS_VALIDATE_CACHE_DIR=/var/lib/shrincs-validate/validate-cache
@@ -30,7 +31,9 @@ MemoryMax=5G
 TasksMax=1024
 UMask=0007
 
-# No network: loopback and Unix sockets only.
+# No network: isolated network namespace (private loopback only, blocking host 127.0.0.53:53 systemd-resolved)
+# plus cgroup IPAddressDeny and nftables defense-in-depth. /run/shrincs-train/checker.sock crosses via mount ns.
+PrivateNetwork=yes
 IPAddressDeny=any
 IPAddressAllow=localhost
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
@@ -41,11 +44,12 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-# Batch worktrees (setgid group shrincs-work) are written by the daemon; the checker may write test caches in them.
-# /run/shrincs-train (tmpfiles.d: shrincs-validate:shrincs-train 2770) holds the socket only the daemon can reach.
+# work/ is 0750 shrincs-train:shrincs-work so the checker cannot unlink/replace batch dirs or plant symlinks;
+# only batch-<sha12>/node_modules (0770) is group-writable for Vitest caches. context/ and deps/ are read-only,
+# and staging/ is completely inaccessible. /run/shrincs-train holds the socket only the daemon can reach.
 ReadWritePaths=/var/lib/shrincs-validate /var/lib/shrincs-train/work /run/shrincs-train
-ReadOnlyPaths=/var/lib/shrincs-train/deps
-InaccessiblePaths=/var/lib/shrincs-train/mirror.git /etc/shrincs /var/log
+ReadOnlyPaths=/var/lib/shrincs-train/deps /var/lib/shrincs-train/context
+InaccessiblePaths=/var/lib/shrincs-train/mirror.git /var/lib/shrincs-train/staging /etc/shrincs /var/log
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

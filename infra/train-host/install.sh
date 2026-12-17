@@ -83,10 +83,12 @@ if ! getent passwd "$CHECK_USER" >/dev/null; then
 fi
 id -nG "$CHECK_USER" | tr ' ' '\n' | grep -qx "$TRAIN_USER" && die "$CHECK_USER must not be in group $TRAIN_USER"
 
-# 0751: the checker may traverse to work/ and deps/, but cannot list the data dir or read the mirror.
+# 0751: the checker may traverse to work/, context/, and deps/, but cannot list the data dir or read mirror/staging.
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0751 "$DATA_DIR"
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0700 "$DATA_DIR/mirror.git"
-install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 2770 "$DATA_DIR/work"
+install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0700 "$DATA_DIR/staging"
+install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 0750 "$DATA_DIR/work"
+install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 0750 "$DATA_DIR/context"
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0755 "$DATA_DIR/deps"
 install -d -o "$CHECK_USER" -g "$CHECK_USER" -m 0700 "$CHECK_HOME"
 install -d -o root -g "$TRAIN_USER" -m 0750 "$(dirname "$ENV_FILE")"

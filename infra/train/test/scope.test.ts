@@ -9,12 +9,36 @@ const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
 const add = (path: string) => ({ meta: ":000000 100644 0000000000000000000000000000000000000000 " + "a".repeat(40) + " A", path });
 
 describe("record scope matches ci.yml's merge-group classification (ADR 5098)", () => {
-  it("uses ci.yml's exact patterns", () => {
+  it("uses ci.yml's exact patterns (with EVIDENCE_PATH strictly tightening against dotfiles)", () => {
     // The bash `[[ $x =~ … ]]` patterns in the record-scope step, compared as source text.
     expect(ci).toContain(`[[ $change =~ ${ADDED_REGULAR.source.replace(/ /g, "\\ ")} ]]`);
     expect(ci).toContain(`[[ $path =~ ${GRAPH_PATH.source.replace(/\\\//g, "/")} ]]`);
-    expect(ci).toContain(`$path =~ ${EVIDENCE_PATH.source.replace(/\\\//g, "/")} ]]`);
     expect(ci).toContain(`[[ ! $path =~ ${RECORD_PATH.source.replace(/\\\//g, "/")} ]]`);
+    // EVIDENCE_PATH must remain a strict subset of ci.yml's evidence pattern while rejecting dotfile segments (SEC-03).
+    const ciEvidence = /\$path =~ (\^findings\/FND-\[0-9\]\{6,\}\/evidence\/[^\s]+) \]\]/.exec(ci)?.[1];
+    expect(ciEvidence).toBeDefined();
+    const ciEvidenceRe = new RegExp(ciEvidence!);
+    for (const ok of [
+      "findings/FND-001234/evidence/log.txt",
+      "findings/FND-001234/evidence/sub/a_1-2.log",
+      "findings/FND-001234/evidence/_witness.json",
+    ]) {
+      expect(EVIDENCE_PATH.test(ok), ok).toBe(true);
+      expect(ciEvidenceRe.test(ok), ok).toBe(true);
+    }
+    for (const bad of [
+      "findings/FND-001234/evidence/.gitconfig",
+      "findings/FND-001234/evidence/sub/.env",
+      "findings/FND-001234/evidence/.hidden/log.txt",
+      "findings/FND-001234/evidence/..",
+      "findings/FND-001234/evidence/a/../b",
+      "findings/FND-001234/evidence/a/./b",
+      "findings/FND-001234/evidence/a//b",
+      "findings/FND-001234/evidence/a/",
+    ]) {
+      expect(EVIDENCE_PATH.test(bad), bad).toBe(false);
+      expect(classify([add(bad)]).records, bad).toBe(false);
+    }
   });
 
   it("classifies like the workflow", () => {

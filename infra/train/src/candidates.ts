@@ -3,12 +3,14 @@
 // label, no `m/` branch, no draft. The train adds: the PR's own `record-pr` job passed, the PR is not already in
 // GitHub's queue, and (checked again on the mirror) every file is a record addition. One GraphQL query reads 50 PRs.
 import * as Schema from "effect/Schema";
-import { failedChecks, HOLD_LABELS, RECORD_ONLY_PATH_RE } from "../../lambdas/merge-queue/handler.ts";
+import { failedChecks, HOLD_LABELS, pendingChecks, RECORD_ONLY_PATH_RE } from "../../lambdas/merge-queue/handler.ts";
 import type { CheckRun } from "../../lambdas/merge-queue/ports.ts";
+import { EVIDENCE_PATH } from "./scope.ts";
 
 export const GATE_CHECK = "shrincs-gate";
 export const GATE_APP = "shrincs-review-bot";
 export const RECORD_PR_CHECK = "record-pr";
+export const FULL_CI_CHECK = "check";
 export const ACTIONS_APP = "github-actions";
 
 const PR_FIELDS = `number id isDraft headRefName headRefOid baseRefName isCrossRepository mergeable changedFiles isInMergeQueue title updatedAt
@@ -83,14 +85,14 @@ export interface GqlPull extends Schema.Schema.Type<typeof GqlPull> {}
 
 export type Skip =
   | "closed" | "draft" | "base" | "held" | "platform-branch" | "in-github-queue" | "gate-missing" | "gate-pending"
-  | "gate-failed" | "check-failed" | "record-pr-missing" | "not-record-only" | "conflicting";
+  | "gate-failed" | "check-failed" | "check-pending" | "record-pr-missing" | "check-missing" | "not-record-only" | "conflicting";
 
 /**
  * `gateUnverified`: the gate run's App was not visible (an installation without the checks permission reads it as null
  * over GraphQL). The train confirms its source over REST before the PR goes into a batch (Train.confirmGates).
  */
 export type Verdict =
-  | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean }
+  | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean; readonly fullCheckOk?: boolean }
   | { readonly ok: false; readonly number: number; readonly skip: Skip; readonly detail?: string };
 
 /** GraphQL check runs in the merge-queue Lambda's REST shape, so its predicates apply unchanged. */
@@ -122,7 +124,11 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
   if (p.mergeable === "CONFLICTING") return no("conflicting");
   // A first look only: the mirror classifies the real diff (modes, renames, more than 20 files).
   const files = p.files?.nodes ?? [];
-  if (files.length === p.changedFiles && !files.every((f) => f.changeType === "ADDED" && RECORD_ONLY_PATH_RE.test(f.path))) return no("not-record-only");
+  const isAllowedPath = (path: string) =>
+    RECORD_ONLY_PATH_RE.test(path) && (!path.includes("/evidence/") || EVIDENCE_PATH.test(path));
+  if (files.length === p.changedFiles && !files.every((f) => f.changeType === "ADDED" && isAllowedPath(f.path))) {
+    return no("not-record-only");
+  }
   const commit = p.commits.nodes[0]?.commit;
   const head = p.headRefOid;
   if (commit?.oid !== head) return no("gate-missing", "head commit not listed");
@@ -138,18 +144,37 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
   if (gate.conclusion !== "success") return no("gate-failed");
   const failed = failedChecks(runs, head, GATE_CHECK);
   if (failed.length) return no("check-failed", failed.slice(0, 5).join(","));
-  const hasActionsRun = runs.some((r) => r.app?.slug === ACTIONS_APP);
-  const rec = newest(runs, RECORD_PR_CHECK, ACTIONS_APP);
-  if (!rec || rec.status !== "completed" || rec.conclusion !== "success") {
-    const gateDoneMs = gate.completed_at ? Date.parse(gate.completed_at) : NaN;
-    const graceOk =
-      !hasActionsRun &&
-      opts?.allowMissingActionsAfterMs !== undefined &&
-      Number.isFinite(gateDoneMs) &&
-      (opts.nowMs ?? Date.now()) - gateDoneMs >= opts.allowMissingActionsAfterMs;
-    if (!graceOk) return no("record-pr-missing");
+  const pending = pendingChecks(runs, head, GATE_CHECK);
+  if (pending.length) return no("check-pending", pending.slice(0, 5).join(","));
+  const touchesEvidence = files.some((f) => EVIDENCE_PATH.test(f.path));
+  const fullCheck = newest(runs, FULL_CI_CHECK, ACTIONS_APP);
+  const fullCheckOk = Boolean(fullCheck && fullCheck.status === "completed" && fullCheck.conclusion === "success");
+  if (touchesEvidence) {
+    // Evidence PRs skip `records=true` in PR CI (`record-pr` finishes in ~5s as a no-op): require the full `check`
+    // aggregate run from `github-actions` to complete green, with no grace-period bypass (SEC-18).
+    if (!fullCheckOk) return no("check-missing");
+  } else {
+    const hasActionsRun = runs.some((r) => r.app?.slug === ACTIONS_APP);
+    const rec = newest(runs, RECORD_PR_CHECK, ACTIONS_APP);
+    if (!rec || rec.status !== "completed" || rec.conclusion !== "success") {
+      const gateDoneMs = gate.completed_at ? Date.parse(gate.completed_at) : NaN;
+      const graceOk =
+        !hasActionsRun &&
+        opts?.allowMissingActionsAfterMs !== undefined &&
+        Number.isFinite(gateDoneMs) &&
+        (opts.nowMs ?? Date.now()) - gateDoneMs >= opts.allowMissingActionsAfterMs;
+      if (!graceOk) return no("record-pr-missing");
+    }
   }
-  return { ok: true, number: p.number, headOid: head, title: p.title, gateAt: gate.completed_at ?? "", ...(gate.app === null ? { gateUnverified: true } : {}) };
+  return {
+    ok: true,
+    number: p.number,
+    headOid: head,
+    title: p.title,
+    gateAt: gate.completed_at ?? "",
+    ...(gate.app === null ? { gateUnverified: true } : {}),
+    ...(fullCheckOk ? { fullCheckOk: true } : {}),
+  };
 }
 
 export * as TrainCandidates from "./candidates.ts";

@@ -99,6 +99,9 @@ export const historyOffence = Effect.fn("TrainBatch.historyOffence")(function* (
       if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path)) {
         return Option.some(`commit ${c!.slice(0, 12)} touches ${ch.path}`);
       }
+      if (!ADDED_REGULAR.test(ch.meta)) {
+        return Option.some(`commit ${c!.slice(0, 12)} non-regular-addition ${ch.path}`);
+      }
     }
   }
   return Option.none<string>();
@@ -232,6 +235,9 @@ const singleCommitHistoryCheck = Effect.fnUntraced(function* (parent: string, he
   for (const ch of changes) {
     if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path)) {
       return { offence: Option.some(`commit ${head.slice(0, 12)} touches ${ch.path}`), changes } satisfies SingleCommitCheck;
+    }
+    if (!ADDED_REGULAR.test(ch.meta)) {
+      return { offence: Option.some(`commit ${head.slice(0, 12)} non-regular-addition ${ch.path}`), changes } satisfies SingleCommitCheck;
     }
   }
   return { offence: Option.none<string>(), changes } satisfies SingleCommitCheck;

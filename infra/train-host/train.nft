@@ -8,6 +8,7 @@ delete table inet shrincs_train
 table inet shrincs_train {
   chain output {
     type filter hook output priority 0; policy accept;
+    meta skuid "shrincs-validate" oifname "lo" meta l4proto { udp, tcp } th dport 53 counter reject
     meta skuid "shrincs-validate" oifname != "lo" counter reject
   }
 }

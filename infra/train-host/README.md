@@ -59,7 +59,7 @@ shrincs-merge-train`, after `merge_train_mode = "live"` is applied (that is what
 | Unit | User | Can reach | Cannot reach |
 |---|---|---|---|
 | `shrincs-merge-train` | `shrincs-train` | the mirror, IMDS (instance role), the egress proxy (`allowlist-train.txt`), SQS, DynamoDB, broker-train | — |
-| `shrincs-train-checker` | `shrincs-validate` | batch worktrees (`work/`, group `shrincs-work`), `deps/` read-only, its socket | any network (`IPAddressDeny=any` and `train.nft`), IMDS, the mirror, `/etc/shrincs` |
+| `shrincs-train-checker` | `shrincs-validate` | batch worktrees (`work/`, `0750` group `shrincs-work`, writable only inside `node_modules/`), `context/` & `deps/` read-only, its socket | any network (`PrivateNetwork=yes`, `IPAddressDeny=any`, and `train.nft`), host `127.0.0.53:53` DNS, IMDS, the mirror, `staging/`, `/etc/shrincs` |
 | `shrincs-train-firewall` | root, oneshot | loads `train.nft` before the checker starts | — |
 
 The checker parses PR content (`bun run validate`, the `seed` and `baseline-r1` Vitest files), so it gets no network
@@ -67,8 +67,8 @@ and no credentials. The daemon builds every merge commit from git objects (`git 
 `git commit-tree`) before it asks for a verdict, and pushes those objects: a compromised checker cannot change what is
 pushed, only the verdict. `bun install` from `main`'s lockfile runs as the daemon into `deps/<lockfile sha256>/`.
 
-Directories: `/var/lib/shrincs-train` `0751`, `mirror.git` `0700`, `work` `2770 shrincs-train:shrincs-work`, `deps`
-`0755`; `/var/lib/shrincs-validate` `0700`; `/run/shrincs-train` `2770 shrincs-validate:shrincs-train` (tmpfiles.d).
+Directories: `/var/lib/shrincs-train` `0751`, `mirror.git` `0700`, `staging` `0700`, `work` `0750 shrincs-train:shrincs-work`,
+`context` `0750 shrincs-train:shrincs-work`, `deps` `0755`; `/var/lib/shrincs-validate` `0700`; `/run/shrincs-train` `2770 shrincs-validate:shrincs-train` (tmpfiles.d).
 
 ## Operations (SSM Session Manager only; there is no SSH)
 

@@ -2,9 +2,9 @@
 // Configuration is /etc/shrincs/train.env (infra/train-host/README.md). GitHub tokens come from broker-train, the
 // merge-group verdict from hygiene, the checks from the checker over a Unix socket (it has no network). State goes to
 // DynamoDB: a single-writer lock, per-PR states and the cycle history the status API reads.
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -57,6 +57,8 @@ export const hostConfig = Config.all({
   hygieneFunctionName: Config.NonEmptyString("HYGIENE_FUNCTION_NAME"),
   mirrorDir: Config.NonEmptyString("MIRROR_DIR"),
   workDir: Config.NonEmptyString("WORK_DIR"),
+  stagingDir: Config.option(Config.NonEmptyString("STAGING_DIR")),
+  contextDir: Config.option(Config.NonEmptyString("CONTEXT_DIR")),
   checkerSocket: Config.NonEmptyString("CHECKER_SOCKET"),
   defaultBranch: Config.NonEmptyString("DEFAULT_BRANCH").pipe(Config.withDefault("main")),
   maxBatch: Config.schema(PositiveIntFromString, "MAX_BATCH").pipe(Config.withDefault(100)),
@@ -97,6 +99,8 @@ const CheckerErrorPayload = Schema.Struct({ error: Schema.String });
 const decodeCheckOutcome = Schema.decodeUnknownEffect(Schema.fromJsonString(CheckOutcome));
 const decodeCheckerError = Schema.decodeUnknownOption(Schema.fromJsonString(CheckerErrorPayload));
 
+export const MAX_CHECKER_RESPONSE_BYTES = 2 * 1024 * 1024;
+
 /** One request to the checker over its socket: a JSON line out, a JSON line back. */
 export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
   socket: string,
@@ -106,6 +110,7 @@ export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
   const line = yield* Effect.callback<string, CheckerSocketError>((resume) => {
     const c = createConnection(socket);
     let buf = "";
+    let bufBytes = 0;
     let settled = false;
     const finish = (eff: Effect.Effect<string, CheckerSocketError>) => {
       if (settled) return;
@@ -114,6 +119,12 @@ export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
     };
     c.on("connect", () => c.write(`${JSON.stringify(req)}\n`));
     c.on("data", (d) => {
+      bufBytes += d.length;
+      if (bufBytes > MAX_CHECKER_RESPONSE_BYTES) {
+        c.destroy();
+        finish(Effect.fail(new CheckerSocketError({ message: "checker: response exceeded maximum size" })));
+        return;
+      }
       buf += d.toString("utf8");
       const nl = buf.indexOf("\n");
       if (nl < 0) return;
@@ -299,8 +310,37 @@ export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
   );
 });
 
+/**
+ * Stage `implementer-context.json` in the private `0700` staging directory (`O_CREAT|O_EXCL`), set group to the
+ * read-only context directory's group (`shrincs-work`) with mode `0640`, and atomically `renameSync` into place.
+ * Even if a symlink somehow existed at `contextFile`, POSIX `rename` replaces it rather than following it (SEC-03).
+ */
+export function writeContextFileAtomic(stagingDir: string, contextFile: string, text: string): void {
+  const contextDir = dirname(contextFile);
+  mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  mkdirSync(contextDir, { recursive: true, mode: 0o750 });
+  const tmp = join(
+    stagingDir,
+    `implementer-context.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 10)}.tmp`,
+  );
+  try {
+    writeFileSync(tmp, text, { mode: 0o600, flag: "wx" });
+    const contextGid = statSync(contextDir).gid;
+    const myGid = process.getgid?.();
+    if (myGid !== undefined && contextGid !== myGid) {
+      chownSync(tmp, -1, contextGid);
+    }
+    chmodSync(tmp, 0o640);
+    renameSync(tmp, contextFile);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
   taskApiBase: string,
+  stagingDir: string,
   contextFile: string,
   proxy: Option.Option<string>,
 ) {
@@ -312,8 +352,7 @@ const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
       } as RequestInit);
       if (!r.ok) throw new Error(String(r.status));
       const text = await r.text();
-      writeFileSync(contextFile, text);
-      chmodSync(contextFile, 0o640);
+      writeContextFileAtomic(stagingDir, contextFile, text);
       return contextFile as string | null;
     },
     catch: (cause) => cause,
@@ -779,7 +818,9 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
     const cfg = yield* readHostConfig(env);
     const [owner, name] = cfg.contentRepo.split("/") as [string, string];
     const book = new StatusBook();
-    const contextFile = join(cfg.workDir, "implementer-context.json");
+    const stagingDir = Option.getOrElse(cfg.stagingDir, () => join(cfg.workDir, "..", "staging"));
+    const contextDir = Option.getOrElse(cfg.contextDir, () => join(cfg.workDir, "..", "context"));
+    const contextFile = join(contextDir, "implementer-context.json");
     const deps = join(cfg.workDir, "..", "deps");
 
     const awsLayer = TrainAws.layer({ region: cfg.awsRegion, env });
@@ -836,8 +877,8 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
                 const manifests = yield* manifestPaths(batch.tip).pipe(
                   Effect.provideService(TrainGit.Service, git),
                 );
-                yield* materializeIncremental(cfg.mirrorDir, batch.tip, tree, d, manifests, env);
-                const ctx = yield* fetchContextIndex(cfg.taskApiBase, contextFile, cfg.httpsProxy);
+                yield* materializeIncremental(cfg.mirrorDir, batch.tip, tree, d, manifests, env, stagingDir);
+                const ctx = yield* fetchContextIndex(cfg.taskApiBase, stagingDir, contextFile, cfg.httpsProxy);
                 return yield* askChecker(cfg.checkerSocket, { tree, context: ctx });
               }),
             ).pipe(

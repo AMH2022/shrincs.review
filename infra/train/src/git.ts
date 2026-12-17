@@ -59,9 +59,20 @@ export class Service extends Context.Service<Service, Interface>()(
 export function make(dir: string, baseEnv: Record<string, string | undefined> = process.env): Interface {
   const run = Effect.fn("TrainGit.run")(function* (args: readonly string[], opts: GitRunOptions = {}) {
     return yield* Effect.callback<GitResult, GitCommandError>((resume) => {
-      const env = { ...baseEnv, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C", ...opts.env } as Record<string, string>;
+      const env = {
+        ...baseEnv,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        LC_ALL: "C",
+        ...opts.env,
+      } as Record<string, string>;
       const timeout = opts.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-      const child = execFile("git", ["-C", dir, ...args], { env, maxBuffer: 256 * 1024 * 1024, encoding: "utf8", timeout, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
+      const child = execFile(
+        "git",
+        ["-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+        { env, maxBuffer: 256 * 1024 * 1024, encoding: "utf8", timeout, killSignal: "SIGKILL" },
+        (err, stdout, stderr) => {
         const code = err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1) : 0;
         if (code !== 0 && !opts.allowFail) {
           resume(Effect.fail(new GitCommandError({
